@@ -243,6 +243,24 @@ def unit() -> None:
                     ("enforce_eager", "w32")}, "--retry-preempted retries preempted points that fit, not gpu_mem_low")
     check(pre.get(("vllm_default", "w128")) == "report", "no retry at/after a concurrency that OOMed")
     check(pre.get(("enforce_eager", "w128")) == "report", "no retry when KV demand exceeds the cache (256 > 0.9 x 100)")
+    # ladder: an enabler step (pt_static) losing to the step before it is expected, a real step is not
+    lad = []
+    for cfg, thr in (("pt_eager", 100), ("pt_sdpa", 200), ("pt_static", 100), ("pt_compile_nograph", 50)):
+        lad.append(dict(config=cfg, workload="w8", workload_label="in1/out1/c8", kind="grid", input_len=1, output_len=1,
+                        prefix_len=0, concurrency=8, status="ok", n_repeats=2, n_failed=0, output_throughput=thr,
+                        median_ttft_ms=10, median_e2el_ms=100, median_tpot_ms=1, cv_output_throughput=0.01,
+                        engine="pytorch", completed=8, num_prompts=8, preemptions=0))
+    pd.DataFrame(lad).to_csv(run / "results.csv", index=False)
+    (run / "summary.json").write_text(json.dumps({"server_facts": {}, "ladders": {"pytorch_static": [
+        dict(config=c, added=c, category="") for c in ("pt_eager", "pt_sdpa", "pt_static", "pt_compile_nograph")]}}))
+    why = {f["detail"] for f in anomalies.detect(run) if f["check"] == "ladder"}
+    check(why == {"pytorch_static: pt_static 100 -> pt_compile_nograph 50 tok/s"},
+          "ladder check skips the pt_static enabler step but still flags real regressions")
+    from llmbench.results import _ladder_comparisons
+    cmp_ = {(c["off"], c["on"]) for c in _ladder_comparisons(json.loads((run / "summary.json").read_text())["ladders"],
+                                                              {r["config"] for r in lad})}
+    check(("pt_sdpa", "pt_static") not in cmp_ and ("pt_static", "pt_compile_nograph") in cmp_,
+          "enabler step left out of the category comparisons")
     shutil.rmtree(run)
     shutil.rmtree(tmp)
 

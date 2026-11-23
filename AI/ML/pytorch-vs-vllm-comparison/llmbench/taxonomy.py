@@ -38,6 +38,14 @@ CATEGORIES: list[tuple[str, str]] = [
     ("large_scale", "Large-Scale Serving"),
 ]
 CATEGORY_LABEL = dict(CATEGORIES)
+
+# Ladder steps that only enable a later step and are expected to be slower on their own. They stay in the
+# waterfall but are not reported as an optimization of any category, and the ladder anomaly check skips
+# them. Keyed by config name so it also applies to runs whose summary.json predates this.
+ENABLER_STEPS: dict[str, str] = {
+    "pt_static": "a static KV cache only enables torch.compile / CUDA graphs; without them HF attends over the "
+                 "whole preallocated cache every step, so this step is expected to be slower",
+}
 CATEGORY_LABEL["end_to_end"] = "End-to-End"
 CATEGORY_ORDER = [c for c, _ in CATEGORIES] + ["end_to_end"]
 

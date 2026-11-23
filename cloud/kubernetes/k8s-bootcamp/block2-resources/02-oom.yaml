@@ -1,0 +1,14 @@
+# Block 2, Step 2: container allocates 150M against a 100Mi limit.
+apiVersion: v1
+kind: Pod
+metadata: { name: oom-demo, namespace: bootcamp }
+spec:
+  nodeSelector: { topology.kubernetes.io/zone: zone-a }
+  containers:
+  - name: hog
+    image: polinux/stress
+    command: ["stress"]
+    args: ["--vm", "1", "--vm-bytes", "150M", "--vm-hang", "1"]
+    resources:
+      requests: { memory: 50Mi }
+      limits:   { memory: 100Mi }

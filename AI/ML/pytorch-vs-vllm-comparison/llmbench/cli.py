@@ -167,7 +167,7 @@ def resolve(a: argparse.Namespace) -> H.Hardware:
 
 def apply_summary(a: argparse.Namespace, s: dict) -> None:
     """An existing run fixes model, TP, grid, memory and context so everything stays comparable."""
-    for k in ("model", "tp", "dtype", "max_model_len", "gpu_mem", "grid", "mm_off", "weights_gib"):
+    for k in ("model", "tp", "dtype", "max_model_len", "gpu_mem", "grid", "mm_off", "weights_gib", "all_workloads"):
         if s.get(k) is not None:
             setattr(a, k, s[k])
     a.autosize_why = s.get("autosize_why", [])
@@ -231,7 +231,7 @@ def build_plan(a: argparse.Namespace, exclude: Optional[set[str]] = None, quiet:
 def new_summary(a: argparse.Namespace, run_id: str, wls: list[Workload], ladders: dict) -> dict:
     ref = GRIDS[a.grid]["reference"]
     return dict(run_id=run_id, model=a.model, family=None, tp=a.tp, dtype=a.dtype, weights_gib=a.weights_gib,
-                autosize_why=a.autosize_why, grid=a.grid, max_model_len=a.max_model_len, gpu_mem=a.gpu_mem,
+                autosize_why=a.autosize_why, grid=a.grid, all_workloads=bool(a.all_workloads), max_model_len=a.max_model_len, gpu_mem=a.gpu_mem,
                 mm_off=a.mm_off, min_repeats=a.min_repeats, max_repeats=a.max_repeats, target_cv=a.target_cv,
                 slo=a.slo, reference=list(ref), reference_label=next(w.label for w in wls if w.kind == "reference"),
                 configs=[], workloads=[w.to_dict() for w in wls], server_facts={}, skipped={}, ladders=ladders,

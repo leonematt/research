@@ -618,9 +618,10 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
         resolve_rates(wls, summary["rate_base_rps"])
     plan = []
     for c in cfgs:
-        cw = select_workloads(c, wls, ref_t, a.all_workloads)
-        if targets is not None:
-            cw = [w for w in cw if w.name in targets.get(c.name, {})]
+        if targets is not None:      # retry: exactly the planned points (the run's workload filter isn't stored)
+            cw = [w for w in wls if w.name in targets.get(c.name, {})]
+        else:
+            cw = select_workloads(c, wls, ref_t, a.all_workloads)
         if cw:
             plan.append((c, cw))
     n_runs = sum(len(p) for _, p in plan) * (policy.min_repeats if targets is None else 1)

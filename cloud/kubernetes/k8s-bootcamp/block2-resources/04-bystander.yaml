@@ -1,0 +1,8 @@
+# BestEffort pod: no requests, uses almost no memory.
+apiVersion: v1
+kind: Pod
+metadata: { name: bystander-besteffort, namespace: bootcamp }
+spec:
+  nodeSelector: { topology.kubernetes.io/zone: zone-a }
+  containers:
+  - { name: c, image: registry.k8s.io/pause:3.10 }

@@ -35,6 +35,7 @@ import json
 import re
 from pathlib import Path
 
+from .taxonomy import ENABLER_STEPS
 from .util import is_num, write_json
 
 SEVERITY = {"server": 0, "failed": 1, "impossible": 2, "incomplete": 3, "errors": 4, "partial": 5,
@@ -158,6 +159,8 @@ def detect(run_dir: Path, noisy_cv: float = 0.10, dip: float = 0.25, preempted: 
         present = [s["config"] for s in steps if s["config"] in set(ok["config"])]
         for prev, cur in zip(present, present[1:]):
             if cur == "vllm_optimized_spec":       # spec decoding at high concurrency is expected to lose
+                continue
+            if cur in ENABLER_STEPS:               # e.g. static KV cache before compile: expected to lose
                 continue
             for wl in set(idx.xs(cur, level="config").index) & set(idx.xs(prev, level="config").index):
                 a, b = _f(idx.loc[(prev, wl)].get("output_throughput")), _f(idx.loc[(cur, wl)].get("output_throughput"))

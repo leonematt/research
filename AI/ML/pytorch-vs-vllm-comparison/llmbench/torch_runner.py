@@ -107,11 +107,12 @@ def run_pytorch(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: l
     draft = (derived(a.model, "draft") or {}).get("model", "")
     plan = []
     for c in cfgs:
-        cw = [w for w in select_workloads(c, wls, ref_t, a.all_workloads)
-              if not (c.pt.get("assisted") and w.concurrency != 1)]
-        if targets is not None:
+        if targets is not None:      # retry: exactly the planned points (the run's workload filter isn't stored)
             want = targets.get(c.name, {})
-            cw = [w for w in cw if w.name in want or "*" in want]
+            cw = [w for w in wls if w.name in want or "*" in want]
+        else:
+            cw = select_workloads(c, wls, ref_t, a.all_workloads)
+        cw = [w for w in cw if not (c.pt.get("assisted") and w.concurrency != 1)]
         if cw:
             plan.append((c, cw))
     eta = sampling.ETA(sum(len(w) for _, w in plan) * (a.min_repeats if targets is None else 1) + len(plan))

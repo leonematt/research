@@ -471,7 +471,7 @@ def pytorch_catalog() -> tuple[list[Config], dict]:
         "pytorch_static": [
             dict(config="pt_eager", added="start: HF generate(), eager", category=""),
             dict(config="pt_sdpa", added="+ fused attention (SDPA)", category="model_kernels"),
-            dict(config="pt_static", added="+ static KV cache", category="paged_attention"),
+            dict(config="pt_static", added="+ static KV cache (enables compile; slower alone)", category=""),
             dict(config="pt_compile_nograph", added="+ torch.compile fusion", category="kernel_fusion"),
             dict(config="pt_compile", added="+ CUDA graphs", category="cuda_graphs"),
             dict(config="pt_optimized", added="+ FP8 (= optimized)", category="quantization"),
@@ -479,7 +479,7 @@ def pytorch_catalog() -> tuple[list[Config], dict]:
         "pytorch_serving": [
             dict(config="pt_eager", added="start: HF generate(), eager", category=""),
             dict(config="pt_sdpa", added="+ fused attention (SDPA)", category="model_kernels"),
-            dict(config="pt_static", added="+ static KV cache", category="paged_attention"),
+            dict(config="pt_static", added="+ static KV cache (enables compile; slower alone)", category=""),
             dict(config="pt_cb", added="+ paged KV + continuous batching", category="continuous_batching"),
             dict(config="pt_cb_compile", added="+ torch.compile", category="kernel_fusion"),
             dict(config="pt_serve_optimized", added="+ CUDA graphs + async batching (= optimized)",

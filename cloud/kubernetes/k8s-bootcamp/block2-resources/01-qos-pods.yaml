@@ -1,0 +1,39 @@
+# Block 2, Step 1: one pod per QoS class, same node, to compare their cgroups.
+apiVersion: v1
+kind: Pod
+metadata: { name: qos-guaranteed, namespace: bootcamp }
+spec:
+  nodeSelector: { topology.kubernetes.io/zone: zone-a }
+  securityContext: { runAsNonRoot: true, runAsUser: 65535, seccompProfile: { type: RuntimeDefault } }
+  containers:
+  - name: c
+    image: registry.k8s.io/pause:3.10
+    securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+    resources:
+      requests: { cpu: 100m, memory: 64Mi }
+      limits:   { cpu: 100m, memory: 64Mi }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: qos-burstable, namespace: bootcamp }
+spec:
+  nodeSelector: { topology.kubernetes.io/zone: zone-a }
+  securityContext: { runAsNonRoot: true, runAsUser: 65535, seccompProfile: { type: RuntimeDefault } }
+  containers:
+  - name: c
+    image: registry.k8s.io/pause:3.10
+    securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+    resources:
+      requests: { cpu: 50m, memory: 32Mi }
+      limits:   { memory: 128Mi }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: qos-besteffort, namespace: bootcamp }
+spec:
+  nodeSelector: { topology.kubernetes.io/zone: zone-a }
+  securityContext: { runAsNonRoot: true, runAsUser: 65535, seccompProfile: { type: RuntimeDefault } }
+  containers:
+  - name: c
+    image: registry.k8s.io/pause:3.10
+    securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }

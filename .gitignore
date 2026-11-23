@@ -17,3 +17,5 @@ env.sh
 run_id.txt
 
 *.parquet
+
+*.log

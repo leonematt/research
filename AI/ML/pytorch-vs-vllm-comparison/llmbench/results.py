@@ -25,7 +25,7 @@ import math
 from pathlib import Path
 from typing import Optional
 
-from .taxonomy import CATEGORY_LABEL, CATEGORY_ORDER, COMPARE_METRICS, METRICS, all_comparisons
+from .taxonomy import CATEGORY_LABEL, CATEGORY_ORDER, COMPARE_METRICS, ENABLER_STEPS, METRICS, all_comparisons
 from .util import is_num, durable_write, read_row
 
 LONG_METRICS = list(METRICS)
@@ -203,6 +203,8 @@ def _ladder_comparisons(ladders: dict, names: set[str], known: set[tuple[str, st
         present = [s for s in steps if s["config"] in names]
         for prev, cur in zip(present, present[1:]):
             if (prev["config"], cur["config"]) in seen:      # already an ablation / another ladder
+                continue
+            if cur["config"] in ENABLER_STEPS:                 # not an optimization on its own
                 continue
             seen.add((prev["config"], cur["config"]))
             out.append(dict(category=cur["category"] or "end_to_end", engine=lname.split("_")[0], off=prev["config"],
