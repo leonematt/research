@@ -310,7 +310,9 @@ class Server:
         else:
             mem = meminfo_gib()
         hw = self.a.hw
-        if hw is not None and not hw.unified:
+        # no nvidia-smi index (a faked card in the offline tests): an empty id list would read every
+        # real GPU, and wait on a desktop's card it isn't using
+        if hw is not None and not hw.unified and hw.smi_ids(self.n_gpus):
             ids = hw.smi_ids(self.n_gpus)
             warn = wait_gpu_free(self.gpu_mem(), ids)
             if warn:
