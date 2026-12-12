@@ -53,14 +53,22 @@ def need_more(rows: list[dict], attempted: int, p: Policy, force_extra: int = 0)
     return c == c and c > p.target_cv
 
 
-QUIET_PROBES = 2   # workloads with >= 2 repeats needed before a config counts as quiet
+# Floors on repeats per cell, whatever the preset asks for. One repeat can't show its own spread,
+# low concurrency and speculative decoding are the noisiest cells, and the old "quiet" downshift
+# (1 repeat once two workloads agreed) left 86% of a full run at n=1.
+MIN_REPEATS = 2
+MIN_REPEATS_NOISY = 3       # closed loop at c <= 2, and every speculative config
 
 
-def is_quiet(cvs: list[float], p: Policy) -> bool:
-    """A config whose first QUIET_PROBES measured workloads all agreed to within half the target
-    spread gets 1 repeat for the rest: a second repeat would only re-measure the same number.
-    (On a stable box this halves the run; noisy configs keep the full adaptive treatment.)"""
-    return len(cvs) >= QUIET_PROBES and all(c <= p.target_cv / 2 for c in cvs[:QUIET_PROBES])
+def is_spec_config(cfg) -> bool:
+    return "--speculative-config" in (cfg.args or []) or bool((cfg.pt or {}).get("assisted"))
+
+
+def cell_policy(base: Policy, cfg, w) -> Policy:
+    """`base` raised to the floor for this (config, workload)."""
+    noisy = is_spec_config(cfg) or (w.closed_loop and 0 < w.concurrency <= 2)
+    lo = max(base.min_repeats, MIN_REPEATS_NOISY if noisy else MIN_REPEATS)
+    return Policy(lo, max(base.max_repeats, lo), base.target_cv)
 
 
 class ETA:

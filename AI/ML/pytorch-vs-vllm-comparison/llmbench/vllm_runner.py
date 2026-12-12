@@ -20,10 +20,13 @@ from typing import Optional
 
 from . import client, profiling, sampling, sweep, tailor
 from .configs import Config, select_workloads
-from .hardware import nvcc_env, vllm_version, wait_gpu_free, wait_gpu_settle, gpu_mem_state
-from .metrics import parse_slo, summarize
+from .hardware import (GpuSampler, gpu_mem_state, nvcc_env, vllm_quant_label, vllm_version, wait_gpu_free,
+                       wait_gpu_settle)
+from .metrics import littles_check, parse_slo, summarize
 from .results import aggregate, base_row, write_row
 from .util import drop_page_cache, http_get, http_post_json, meminfo_gib, read_row, write_json
+from . import prompts as P
+from . import quality
 from .workloads import NATIVE_KINDS, Workload, make_prompts, regular_vocab, resolve_rates
 
 # ----------------------------------------------------------------------------
@@ -32,6 +35,8 @@ from .workloads import NATIVE_KINDS, Workload, make_prompts, regular_vocab, reso
 
 LOG_FACTS = {
     "kv_cache_tokens": r"KV cache size:\s*([\d,]+)\s*tokens",
+    "kv_natural_blocks": r"Overriding num_gpu_blocks=(\d+) with num_gpu_blocks_override",
+    "kv_override_blocks": r"with num_gpu_blocks_override=(\d+)",
     "max_concurrency_x": r"Maximum concurrency for\s*[\d,]+\s*tokens per request:\s*([\d.]+)x",
     "weights_load_s": r"Loading weights took\s*([\d.]+)\s*seconds",
     "model_load_gib": r"Model loading took\s*([\d.]+)\s*Gi?B",
@@ -57,6 +62,10 @@ LOG_FACTS = {
     # "Using FlashInfer backend", "Using FLASH_ATTN attention backend out of potential backends",
     # "Using AttentionBackendEnum.FLASHINFER backend." (vLLM >= 0.15, chosen with --attention-backend)
     "attention_backend": r"Using\s+(?:AttentionBackendEnum\.)?([A-Za-z0-9_]+(?: Attention)?)\s+(?:attention\s+)?backend",
+    # the linear kernel vLLM picked for the quantized layers: "Selected MarlinFP8ScaledMMLinearKernel for
+    # Fp8PerTensorOnlineLinearMethod" (FP8), "Using MarlinLinearKernel for AutoAWQMarlinLinearMethod" (AWQ)
+    "linear_kernel": r"(?:Selected|Using) (\w+LinearKernel) for (?!mixed)\w+",
+    "linear_method": r"(?:Selected|Using) \w+LinearKernel for (?!mixed)(\w+)",
 }
 
 
@@ -73,7 +82,7 @@ def parse_server_log(path: Path) -> dict:
         raw = next(g for g in m.groups() if g is not None)
         raw = {"enabled": "True", "disabled": "False"}.get(raw.lower(), raw)
         val = raw.replace(",", "") if key != "cfg_custom_ops" else raw
-        if key == "attention_backend" or key.startswith("cfg_"):
+        if key in ("attention_backend", "linear_kernel", "linear_method") or key.startswith("cfg_"):
             facts[key] = val.strip().strip("'\"") if key != "cfg_custom_ops" else val.replace("'", "").strip()
         else:
             try:
@@ -84,6 +93,9 @@ def parse_server_log(path: Path) -> dict:
     facts["compile_cached"] = bool(re.search(
         r"Directly load AOT compilation|from standalone compile artifacts|Loading .*compil.* from cache",
         txt, flags=re.IGNORECASE))
+    label = vllm_quant_label(facts)
+    if label:
+        facts["quant_path"] = label
     return facts
 
 
@@ -228,6 +240,7 @@ class Server:
         self.logf = None
         self.port = a.port
         self._reset_warned = False
+        self.kv_override_blocks: Optional[int] = None
 
     @property
     def n_gpus(self) -> int:
@@ -256,6 +269,8 @@ class Server:
                 "profiler": "torch", "torch_profiler_dir": str(self.profile_dir.resolve()),
                 "torch_profiler_with_stack": False, "torch_profiler_record_shapes": False})]
         cmd += self.cfg.args
+        if self.kv_override_blocks and "--num-gpu-blocks-override" not in self.cfg.args:
+            cmd += ["--num-gpu-blocks-override", str(self.kv_override_blocks)]
         if self.a.extra_server_args:
             cmd += shlex.split(self.a.extra_server_args)
         return cmd
@@ -276,6 +291,10 @@ class Server:
             e["VLLM_TORCH_PROFILER_DIR"] = str(self.profile_dir.resolve())     # vLLM < 0.13
         e.update(self.cfg.env)
         e.setdefault("VLLM_LOGGING_LEVEL", "INFO")
+        if wants_fusion_probe(self.a, self.cfg):
+            # the fusion passes only run (and count their matches) when the graph is compiled
+            # fresh; a compile-cache hit loads the already-fused graph and reports nothing
+            e["VLLM_DISABLE_COMPILE_CACHE"] = "1"
         return e
 
     def start(self) -> dict:
@@ -376,6 +395,110 @@ class Server:
         wait_gpu_settle(self.a.settle_s, hw.smi_ids(self.n_gpus) if hw and not hw.unified else None)
 
 
+def wants_quality(a: argparse.Namespace, cfg: Config, facts: dict) -> bool:
+    """Quality checks for every config that changes numerics or decoding, the bf16 baseline, and
+    the bf16 configs pinned to another attention backend (attn_*, backend twins): a knob that
+    switches the backend (FP8 KV -> FLASHINFER) is judged against bf16 on that same backend."""
+    if not getattr(a, "quality", True) or facts.get("status") != "ok":
+        return False
+    from .attribution import is_quantized, is_spec
+    d = cfg.to_dict()
+    return (cfg.name == quality.BASELINE or is_quantized(d, facts) or is_spec(d, facts)
+            or cfg.name.startswith("attn_") or cfg.tier == "twin")
+
+
+# fp8_online vs fp8_nofuse: on FP8-compute cards (sm_89+) the comparison needs proof that the
+# quant-fusion passes matched anything; read vLLM's own pattern-match table after startup
+FUSION_PROBE_CONFIGS = {"fp8_online", "fp8_nofuse"}
+
+
+def wants_fusion_probe(a: argparse.Namespace, cfg: Config) -> bool:
+    return cfg.name in FUSION_PROBE_CONFIGS and (
+        bool((getattr(a, "arch", None) or {}).get("fusion_probe")) or os.environ.get("LLMBENCH_FUSION_PROBE") == "1")
+
+
+def fusion_matches(port: int) -> Optional[dict]:
+    """{pass name: patterns replaced} summed over workers, via the dev-mode collective_rpc route
+    (VLLM_SERVER_DEV_MODE=1, set for every server) -> GPUWorker.get_compilation_match_table."""
+    st, body = http_post_json(f"http://127.0.0.1:{port}/collective_rpc",
+                              {"method": "get_compilation_match_table"}, timeout=60)
+    if st != 200 or not isinstance(body, dict):
+        return None
+    tot: dict = {}
+    for r in body.get("results") or []:
+        if isinstance(r, dict):
+            for k, v in r.items():
+                try:
+                    tot[k] = tot.get(k, 0) + int(v)
+                except (TypeError, ValueError):
+                    pass
+    return tot
+
+
+def backend_of(facts: Optional[dict]) -> str:
+    return str((facts or {}).get("attention_backend") or "").removesuffix(" attention").removesuffix(" Attention").upper()
+
+
+def backend_switches(summary: dict) -> list[tuple[str, str, str]]:
+    """(off, on, on's backend) for every vLLM comparison (ablations, variants, end-to-end, ladder
+    steps) whose two sides resolved to different attention backends. Comparisons whose knob IS the
+    backend (attn_*) and twins themselves are not switches."""
+    from .results import _ladder_comparisons
+    from .taxonomy import all_comparisons
+    facts = summary.get("server_facts", {})
+    cfgs = {c["name"]: c for c in summary.get("configs", [])}
+    names = [n for n in cfgs if (facts.get(n) or {}).get("status") == "ok"]
+    pairs = [(c.off, c.on) for c in all_comparisons(names, int(summary.get("tp") or 1)) if c.engine == "vllm"]
+    pairs += [(c["off"], c["on"]) for c in _ladder_comparisons({k: v for k, v in summary.get("ladders", {}).items()
+                                                               if k.startswith("vllm")}, set(names), set(pairs))]
+    out = []
+    for off, on in pairs:
+        if off.startswith("attn_") or on.startswith("attn_") or "@" in off or "@" in on:
+            continue
+        bo, bn = backend_of(facts.get(off)), backend_of(facts.get(on))
+        if bo and bn and bo != bn and (off, on, bn) not in out:
+            out.append((off, on, bn))
+    return out
+
+
+def twin_config(off: Config, backend: str, existing: list[Config]) -> tuple[Config, bool]:
+    """`off` pinned to `backend`: an existing config when one is exactly that (attn_flashinfer =
+    vllm_default + --attention-backend FLASHINFER), else a new one named off@backend."""
+    args = list(off.args) + ["--attention-backend", backend]
+    for c in existing:
+        if (c.engine == "vllm" and list(c.args) == args and c.env == off.env and c.model_override == off.model_override
+                and c.client == off.client and c.parallel == off.parallel):
+            return c, True
+    return Config(f"{off.name}@{backend.lower()}", "vllm", "twin", [], f"{off.knob} on the {backend} attention backend",
+                  focus=list(off.focus), args=args, env=dict(off.env), model_override=off.model_override,
+                  extra_models=list(off.extra_models), client=off.client, parallel=dict(off.parallel),
+                  components=list(off.components),
+                  note=f"same-backend bf16 base: {off.name} pinned to {backend}"), False
+
+
+def capacity_workloads(cwls: list[Workload]) -> list[Workload]:
+    """The high-concurrency closed-loop workloads (the top two concurrency levels this config ran)."""
+    closed = [w for w in cwls if w.kind in ("grid", "reference") and w.concurrency]
+    levels = sorted({w.concurrency for w in closed}, reverse=True)[:2]
+    return [w for w in closed if w.concurrency in levels]
+
+
+# configs whose knob IS the KV capacity: they keep their own pool
+KV_POOL_EXEMPT = {"gpu_mem_low"}
+
+
+def config_block_size(cfg: Config) -> int:
+    """vLLM's KV block size for this config (--block-size, else the default 16 the attention
+    backends use for this model; the log's KV token count is checked against the pool after start)."""
+    args = list(cfg.args or [])
+    for i, x in enumerate(args):
+        if x == "--block-size" and i + 1 < len(args):
+            return int(args[i + 1])
+        if x.startswith("--block-size="):
+            return int(x.split("=", 1)[1])
+    return 16
+
+
 def _profiler_flag() -> bool:
     v = vllm_version()
     return v is None or v >= (0, 13)
@@ -386,14 +509,18 @@ def _profiler_flag() -> bool:
 # ----------------------------------------------------------------------------
 
 def bench_command(a: argparse.Namespace, model: str, tokenizer: str, wl: Workload, out_dir: Path, fname: str,
-                  num_prompts: Optional[int] = None, meta: Optional[dict] = None, rep: int = 0) -> list[str]:
+                  num_prompts: Optional[int] = None, meta: Optional[dict] = None, rep: int = 0,
+                  seed: Optional[int] = None) -> list[str]:
     cmd = ["vllm", "bench", "serve", "--backend", "vllm", "--host", "127.0.0.1", "--port", str(a.port),
            "--model", model, "--tokenizer", tokenizer,
            "--num-prompts", str(num_prompts or wl.num_prompts),
            "--ignore-eos",
-           "--seed", str(a.seed + 1000 * rep),     # repeat r gets its own prompts; every config the same ones
+           # greedy, like the built-in client and the PyTorch worker. (vllm bench >= 0.2x no longer
+           # sends temperature 0: without this the server samples with the model's generation_config.)
+           "--temperature", "0",
+           "--seed", str(a.seed if seed is None else seed),        # one fixed prompt set per workload: every repeat and config the same
            "--percentile-metrics", "ttft,tpot,itl,e2el", "--metric-percentiles", "50,90,99",
-           "--save-result", "--result-dir", str(out_dir), "--result-filename", fname]
+           "--save-result", "--save-detailed", "--result-dir", str(out_dir), "--result-filename", fname]
     if wl.closed_loop:
         cmd += ["--max-concurrency", str(wl.concurrency), "--request-rate", "inf"]
     else:
@@ -406,6 +533,26 @@ def bench_command(a: argparse.Namespace, model: str, tokenizer: str, wl: Workloa
     if a.extra_bench_args:
         cmd += shlex.split(a.extra_bench_args)
     return cmd
+
+
+DETAILED_KEYS = ("input_lens", "output_lens", "ttfts", "itls", "latencies", "start_times", "queue_times",
+                 "generated_texts", "errors")
+
+
+def take_detailed(path: Path) -> Optional[list]:
+    """The per-request generated texts of a --save-detailed result (request order = prompt order:
+    bench gathers its tasks in order). The bulky per-request lists are then dropped from the json
+    (except errors) so raw/ stays small; the texts go to raw/outputs."""
+    try:
+        data = json.loads(path.read_text())
+    except Exception:  # noqa: BLE001
+        return None
+    texts = data.get("generated_texts")
+    for k in DETAILED_KEYS:
+        if k != "errors":
+            data.pop(k, None)
+    path.write_text(json.dumps(data))
+    return texts
 
 
 def flatten_bench_json(path: Path) -> dict:
@@ -426,13 +573,29 @@ def flatten_bench_json(path: Path) -> dict:
 
 
 class PromptCache:
-    """Tokenizer + vocab loaded once per run (built-in client workloads)."""
+    """Tokenizer + vocab loaded once per run, and each workload's fixed prompt set (cached on disk
+    under <run>/prompts so every config, repeat and engine uses the same one)."""
 
-    def __init__(self, model: str):
+    def __init__(self, model: str, cache_dir: Optional[Path] = None):
         self.model = model
+        self.cache_dir = cache_dir
         self._tok = None
         self._vocab = None
         self._loaded = False
+        self._sets: dict = {}
+
+    def prompt_set(self, a, wl: Workload):
+        if wl.name not in self._sets:
+            tok, vocab = self.get()
+            self._sets[wl.name] = P.prompt_set(wl, wl.num_prompts, a.seed, a.model, vocab, tokenizer=tok,
+                                               cache_dir=self.cache_dir)
+        return self._sets[wl.name]
+
+    def stats(self, texts: list) -> dict:
+        tok, _ = self.get()
+        if tok is None:
+            return {}
+        return P.output_stats([tok.encode(t, add_special_tokens=False) for t in texts if t])
 
     def get(self):
         if not self._loaded:
@@ -443,7 +606,7 @@ class PromptCache:
 
 
 def run_workload(a: argparse.Namespace, server: Server, cfg: Config, model: str, wl: Workload, rep: int,
-                 raw_dir: Path, prompts_cache: PromptCache) -> dict:
+                 raw_dir: Path, prompts_cache: PromptCache, session: str = "", retry_round: int = 0) -> dict:
     fname = f"{cfg.name}__{wl.name}__r{rep}.json"
     json_path = raw_dir / fname
     row_path = raw_dir / f"{cfg.name}__{wl.name}__r{rep}.row.json"
@@ -458,16 +621,28 @@ def run_workload(a: argparse.Namespace, server: Server, cfg: Config, model: str,
 
     reset_ok = server.reset_prefix_cache()
     before = scrape_metrics(a.port)
+    hw = getattr(a, "hw", None)
+    sampler = GpuSampler(hw.smi_ids(cfg.gpus(a.tp)) if hw is not None and not hw.unified else None)
+    sampler.__enter__()
     t0 = time.time()
-    row = dict(base)
+    row = dict(base, session_id=session, retry_round=float(retry_round))
+    if retry_round:
+        row["retry"] = 1.0
+    texts = None
+    try:
+        ps = prompts_cache.prompt_set(a, wl)
+        row["prompt_hash"] = ps.hash
+    except Exception as e:  # noqa: BLE001
+        ps = None
+        row["prompt_hash_error"] = f"{type(e).__name__}: {e}"[:200]
     if native:
-        tok, vocab = prompts_cache.get()
-        prompts = make_prompts(wl, wl.num_prompts, vocab, a.seed + 1000 * rep, tokenizer=tok)
+        prompts = ps
         try:
             res = client.run("127.0.0.1", a.port, model, prompts, wl.concurrency,
                              mode="waves" if cfg.client == "waves" else "closed", timeout=a.bench_timeout)
             row.update(summarize(res["reqs"], res["duration"], parse_slo(a.slo)))
             row.update(n_errors=float(res["n_errors"]), bench_rc=0.0, client="waves" if cfg.client == "waves" else "native")
+            texts = res["texts"]
             if res["n_errors"]:
                 row["bench_error"] = "; ".join(res["errors"])
         except Exception as e:  # noqa: BLE001
@@ -485,18 +660,27 @@ def run_workload(a: argparse.Namespace, server: Server, cfg: Config, model: str,
         row["client"] = "vllm-bench"
         if rc == 0 and json_path.exists():
             row.update(flatten_bench_json(json_path))
+            texts = take_detailed(json_path)
         else:
             row["bench_error"] = err_tail
             print(f"      bench failed rc={rc}: {err_tail.splitlines()[-1] if err_tail else ''}")
+    sampler.__exit__(None, None, None)
+    row.update(sampler.summary)
     after = scrape_metrics(a.port)
     row.update(metric_deltas(before, after))
     row.update(bench_wall_s=time.time() - t0, prefix_reset_ok=float(reset_ok))
+    row.update(littles_check(row, wl))
+    if texts is not None:
+        P.save_outputs(raw_dir, cfg.name, wl.name, rep, texts, dict(prompt_hash=row.get("prompt_hash")))
+        row.update(prompts_cache.stats(texts))
+        row["outputs_saved"] = 1.0
     write_row(raw_dir, row)
     return row
 
 
 def warmup(a: argparse.Namespace, model: str, wl: Workload, tmp_dir: Path) -> None:
-    cmd = bench_command(a, model, a.model, wl, tmp_dir, "warmup.json", num_prompts=a.warmup_prompts)
+    cmd = bench_command(a, model, a.model, wl, tmp_dir, "warmup.json", num_prompts=a.warmup_prompts,
+                        seed=a.seed + 999)       # never the measured prompts
     subprocess.run(cmd, capture_output=True, text=True, timeout=a.bench_timeout)
     (tmp_dir / "warmup.json").unlink(missing_ok=True)
 
@@ -602,6 +786,107 @@ def rebuild_without_rejected(a: argparse.Namespace, cfg: Config, log_path: Path)
     return new
 
 
+def side_run(a: argparse.Namespace, run_dir: Path, cfg: Config, cwls: list[Workload], warm_wl: Workload,
+             prompts_cache: "PromptCache", *, subdir: str, tag: str, pool_blocks: Optional[int], reps: int,
+             extra: dict) -> tuple[dict, list[dict]]:
+    """Start `cfg` once more and run `cwls` `reps` times each into raw/<subdir>/, which the
+    aggregate never reads: drift probes and capacity runs are reported on their own, never
+    merged into a cell or an attribution."""
+    raw = run_dir / "raw" / subdir
+    raw.mkdir(parents=True, exist_ok=True)
+    model = cfg.model_override or a.model
+    server = Server(cfg, model, a, run_dir / "server_logs" / f"{tag}.log", None)
+    server.kv_override_blocks = pool_blocks
+    rows: list[dict] = []
+    try:
+        facts = server.start()
+        if facts.get("status") != "ok":
+            print(f"  !! {tag}: server failed: {facts.get('error')}")
+            return facts, rows
+        warmup(a, model, warm_wl, raw)
+        session = f"{tag}@{time.strftime('%Y%m%dT%H%M%S')}"
+        for w in cwls:
+            for _ in range(reps):
+                r = max(existing_reps(raw, cfg.name, w.name), default=-1) + 1
+                row = run_workload(a, server, cfg, model, w, r, raw, prompts_cache, session=session)
+                row.update(extra)
+                write_row(raw, row)
+                rows.append(row)
+                print(f"  {tag:<24} {w.label:<30} out={row.get('output_throughput', float('nan')):8.1f} tok/s  "
+                      f"pre={row.get('preemptions', float('nan')):.0f}  sm={row.get('gpu_sm_clock_median_mhz', float('nan')):.0f} MHz")
+    finally:
+        server.stop()
+    return facts, rows
+
+
+def _med(xs) -> float:
+    xs = sorted(x for x in xs if isinstance(x, numbers.Number) and x == x)
+    return xs[len(xs) // 2] if len(xs) % 2 else (sum(xs[len(xs) // 2 - 1:len(xs) // 2 + 1]) / 2 if xs else float("nan"))
+
+
+DRIFT_METRICS = ("output_throughput", "median_ttft_ms", "median_tpot_ms", "median_e2el_ms")
+
+
+def drift_probe(a: argparse.Namespace, run_dir: Path, base: Config, ref_wl: Workload, summary: dict, save_summary,
+                prompts_cache: "PromptCache", after: str) -> None:
+    """vllm_default at the reference again, on a fresh server with the run's KV pool: how far the
+    box itself has moved since vllm_default was measured (thermal state, clocks, background load)."""
+    probes = summary.setdefault("drift", [])
+    i = len(probes) + 1
+    pool = int(summary.get("kv_pool_tokens") or 0)
+    print(f"=== drift probe {i}: {base.name} at {ref_wl.label} again (after {after})")
+    facts, rows = side_run(a, run_dir, base, [ref_wl], ref_wl, prompts_cache, subdir="drift", tag=f"drift{i}",
+                           pool_blocks=math.ceil(pool / config_block_size(base)) if pool else None,
+                           reps=sampling.MIN_REPEATS, extra=dict(drift_probe=1.0, drift_index=float(i), drift_after=after))
+    good = [r for r in rows if sampling.good(r)]
+    rec = dict(index=i, after=after, at=time.strftime("%Y-%m-%dT%H:%M:%S"), status=facts.get("status"),
+               workload=ref_wl.name, n=len(good), kv_cache_tokens=facts.get("kv_cache_tokens"),
+               **{m: _med([r.get(m) for r in good]) for m in DRIFT_METRICS + ("gpu_sm_clock_median_mhz", "gpu_temp_max_c")})
+    probes.append(rec)
+    save_summary()
+
+
+CAPACITY_CONFIGS = ("vllm_default", "vllm_optimized")
+
+
+def wants_kv_ppl(a: argparse.Namespace, cfg: Config, facts: dict) -> bool:
+    """KV-reading perplexity: FP8-KV configs (not speculative: their prefill is the target's) and
+    the bf16 configs that can be their same-backend base (attn_*, twins)."""
+    if not getattr(a, "quality", True) or facts.get("status") != "ok" or a.dry_run:
+        return False
+    from .attribution import is_spec
+    fp8_kv = str(facts.get("cfg_kv_cache_dtype") or "auto").startswith("fp8")
+    return (fp8_kv and not is_spec(cfg.to_dict(), facts)) or cfg.name.startswith("attn_") or cfg.tier == "twin"
+
+
+def chunked_perplexity(a: argparse.Namespace, run_dir: Path, cfg: Config, pool_blocks: Optional[int]) -> None:
+    """Restart `cfg` with prefill chunked into quality.CHUNK_TOKENS tokens (max_num_seqs lowered to
+    match, as vLLM requires) and measure the GSM8K-solution NLL again: past the first chunk every
+    token attends to K/V read back from the cache, so the KV dtype is in the number. (Prompt-logprob
+    requests never read the prefix cache in vLLM, so chunking is the only route.)"""
+    n = str(quality.CHUNK_TOKENS)
+    args = [x for i, x in enumerate(cfg.args)
+            if x not in ("--max-num-batched-tokens", "--max-num-seqs", "--no-enable-chunked-prefill")
+            and (i == 0 or cfg.args[i - 1] not in ("--max-num-batched-tokens", "--max-num-seqs"))]
+    c2 = Config(**{**cfg.to_dict(), "args": args + ["--max-num-batched-tokens", n, "--max-num-seqs", n]})
+    server = Server(c2, cfg.model_override or a.model, a, run_dir / "server_logs" / f"{cfg.name}.chunked.log", None)
+    server.kv_override_blocks = pool_blocks
+    try:
+        f = server.start()
+        if f.get("status") != "ok":
+            print(f"  [quality] chunked-prefill perplexity: server failed ({f.get('error')})")
+            return
+        q = quality.add_chunked_nll(quality.HTTPBackend(a.port, cfg.model_override or a.model),
+                                    run_dir / "raw" / "quality" / f"{cfg.name}.json")
+        print(f"  [quality] perplexity with {n}-token prefill chunks (reads the {f.get('cfg_kv_cache_dtype', 'auto')} "
+              f"KV cache): {math.exp(q['nll_chunked']):.3f} on {q['nll_chunked_tokens']:,} tokens  "
+              f"({q['nll_chunked_s']:.0f}s)")
+    except Exception as e:  # noqa: BLE001
+        print(f"  [quality] chunked-prefill perplexity failed: {type(e).__name__}: {str(e)[:200]}")
+    finally:
+        server.stop()
+
+
 def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list[Workload], summary: dict,
              save_summary, targets: Optional[dict[str, dict[str, int]]] = None) -> list[dict]:
     """Run every config's workloads. `targets` = retry mode: {config: {workload: extra good repeats}};
@@ -611,7 +896,7 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
     log_dir.mkdir(parents=True, exist_ok=True)
     ref_t = tuple(summary["reference"])
     ref_wl = next(w for w in wls if w.kind == "reference")
-    prompts_cache = PromptCache(a.model)
+    prompts_cache = PromptCache(a.model, run_dir / "prompts")
     policy = sampling.Policy(a.min_repeats, a.max_repeats, a.target_cv)
     wls_by_name = {w.name: w for w in wls}
     if summary.get("rate_base_rps"):
@@ -624,15 +909,25 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
             cw = select_workloads(c, wls, ref_t, a.all_workloads)
         if cw:
             plan.append((c, cw))
-    n_runs = sum(len(p) for _, p in plan) * (policy.min_repeats if targets is None else 1)
+    n_runs = sum(sampling.cell_policy(policy, c, w).min_repeats for c, cw in plan for w in cw)
     eta = sampling.ETA(n_runs + len(plan))          # + one "run" of time per server start
     mode = "retry" if targets is not None else "sweep"
     print(f"\n[vllm] {mode}: {len(plan)} configs, >= {n_runs} measured runs "
-          f"(repeats {policy.min_repeats}..{policy.max_repeats}, target CV {policy.target_cv:.0%}) -> {run_dir}\n")
+          f"(repeats >= {max(policy.min_repeats, sampling.MIN_REPEATS)}, >= {sampling.MIN_REPEATS_NOISY} at c<=2 and for "
+          f"speculative configs, up to {max(policy.max_repeats, sampling.MIN_REPEATS_NOISY)}; target CV {policy.target_cv:.0%}) -> {run_dir}\n")
     rows: list[dict] = []
     oom_tries: dict[str, int] = {}
+    pool_unreached: set[str] = set()        # couldn't hold the fixed KV pool: rerun at their own
+    by_name = {c.name: c for c in cfgs}
+    plan_wls = {c.name: cw for c, cw in plan}
+    drift_every = int(getattr(a, "drift_every", 0) or 0) if targets is None and not a.dry_run else 0
+    drift_base = by_name.get(quality.BASELINE)
+    since_probe, last_cfg, interrupted = 0, "", False
     ci = 0
     while ci < len(plan):
+        if drift_every and drift_base is not None and since_probe >= drift_every:
+            drift_probe(a, run_dir, drift_base, ref_wl, summary, save_summary, prompts_cache, after=last_cfg)
+            since_probe = 0
         cfg, cwls = plan[ci]
         ci += 1
         model = cfg.model_override or a.model
@@ -641,6 +936,11 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
         if prof_dir is not None:
             prof_dir.mkdir(parents=True, exist_ok=True)
         server = Server(cfg, model, a, log_path, prof_dir)
+        pool = int(summary.get("kv_pool_tokens") or 0)
+        pool_mode = "own" if not pool else ("exempt" if cfg.name in KV_POOL_EXEMPT else
+                                            "own (capacity differs)" if cfg.name in pool_unreached else "fixed")
+        if pool_mode == "fixed":
+            server.kv_override_blocks = math.ceil(pool / config_block_size(cfg))
         print(f"=== [{ci}/{len(plan)}] {cfg.name}  ({cfg.tier}: {cfg.knob})  {eta}")
         if cfg.note:
             print(f"  note: {cfg.note}")
@@ -656,9 +956,7 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
             continue
 
         def config_done() -> bool:
-            """Every workload has enough repeats under the same rules the sweep loop applies,
-            including the quiet downshift (1 repeat once the first two workloads agreed)."""
-            cvs: list[float] = []
+            """Every workload has enough repeats under the same rules the sweep loop applies."""
             rows_now = sweep.load_rows(raw_dir, cfg.name, cwls)
             for w in cwls:
                 if w.kind == "rate" and not w.request_rate:
@@ -666,13 +964,12 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
                 have = list(existing_reps(raw_dir, cfg.name, w.name).values())
                 if any(sweep.is_skip_row(r) for r in have) or sweep.skip_reason(w, rows_now, wls_by_name):
                     continue
-                p = sampling.Policy(1, policy.max_repeats, policy.target_cv) if sampling.is_quiet(cvs, policy) \
-                    else policy
-                if sampling.need_more(have, len(have), p):
+                if sampling.need_more(have, len(have), sampling.cell_policy(policy, cfg, w)):
                     return False
-                c = sampling.cv([r.get("output_throughput") for r in have if sampling.good(r)])
-                if c == c:
-                    cvs.append(c)
+            # a quality pass that never finished (crash, or its result moved aside to redo it) needs the server
+            if wants_quality(a, cfg, summary.get("server_facts", {}).get(cfg.name) or {}) \
+                    and quality.load(raw_dir, cfg.name) is None:
+                return False
             return True
 
         if targets is None and a.resume and config_done():
@@ -692,7 +989,7 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
             # 25.9k tokens for configs with identical memory needs). For KV-limited workloads that
             # would masquerade as a knob effect, so every measured server starts warm.
             if (a.warm_start and facts.get("status") == "ok" and not facts.get("compile_cached")
-                    and (facts.get("compile_s") or 0) >= 1.0):
+                    and (facts.get("compile_s") or 0) >= 1.0 and not wants_fusion_probe(a, cfg)):
                 cold = facts
                 print(f"  cold start: compiled for {cold['compile_s']}s, KV {int(cold.get('kv_cache_tokens') or 0):,} "
                       "tokens; restarting from the compile cache so every config is measured warm")
@@ -703,7 +1000,40 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
         except BaseException:          # Ctrl-C / kill during startup: don't orphan the server
             server.stop()
             raise
+        if pool_mode == "fixed" and facts.get("status") == "ok":
+            natural = facts.get("kv_natural_blocks")
+            if natural is not None and natural < server.kv_override_blocks:
+                print(f"  KV pool: {cfg.name} only fits {int(natural):,} blocks < {server.kv_override_blocks:,} for "
+                      f"{pool:,} tokens; restarting with its own pool (reported as 'capacity differs')")
+                server.stop()
+                log_path.replace(log_path.with_name(f"{cfg.name}.pool.log"))
+                pool_unreached.add(cfg.name)
+                plan.insert(ci, (cfg, cwls))
+                continue
+        elif pool_mode == "fixed" and tailor.oom_kind(log_path.read_text(errors="replace") if log_path.exists() else ""):
+            # out of memory with the override (allocating the pool): one more try at its own pool
+            pool_unreached.add(cfg.name)
+            print(f"  KV pool: {cfg.name} failed to start with the fixed {pool:,}-token pool; "
+                  "retrying with its own pool (reported as 'capacity differs')")
+            server.stop()
+            log_path.replace(log_path.with_name(f"{cfg.name}.pool.log"))
+            plan.insert(ci, (cfg, cwls))
+            continue
+        facts.update(kv_pool=pool_mode, kv_pool_tokens=pool or None)
+        if facts.get("status") == "ok" and wants_fusion_probe(a, cfg):
+            fm = fusion_matches(a.port)
+            facts["fusion_matches"] = fm
+            facts["fusion_quant_matches"] = (sum(v for k, v in fm.items() if "quant" in k.lower())
+                                             if isinstance(fm, dict) else None)
+            print(f"  [fusion] pattern matches after a fresh compile: {fm if fm is not None else 'unavailable'}")
+        if pool_mode == "fixed" and facts.get("kv_cache_tokens") and abs(facts["kv_cache_tokens"] - pool) > 64:
+            facts["kv_pool"] = "own (capacity differs)"
+            facts["kv_pool_note"] = f"asked {pool:,} tokens, got {int(facts['kv_cache_tokens']):,}"
         eta.tick()
+        # every row measured on this server start shares one session id; rows from different
+        # sessions are never merged into one cell (results.aggregate)
+        session = f"{cfg.name}@{time.strftime('%Y%m%dT%H%M%S')}"
+        facts["session_id"] = session
         facts["gpu_count"] = cfg.gpus(a.tp)
         facts["gpu_mem_used"] = server.gpu_mem()
         if oom_tries.get(cfg.name):
@@ -762,7 +1092,6 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
             # closed-loop workloads first: the default's capacity sizes the rate workloads
             ordered = [w for w in cwls if w.kind != "rate"] + [w for w in cwls if w.kind == "rate"]
             cfg_rows: list[dict] = []
-            quiet_cvs: list[float] = []          # run-to-run spread seen on this config so far
             for w in ordered:
                 if w.kind == "rate" and not w.request_rate:
                     if cfg.name == "vllm_default":
@@ -788,28 +1117,25 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
                     write_row(raw_dir, srow)
                     print(f"  {w.label:<36} skipped: {reason}")
                     continue
-                force = targets[cfg.name][w.name] if targets is not None else 0
-                base_good = sum(1 for r in have.values() if sampling.good(r)) if targets is not None else 0
-                p = sampling.Policy(base_good + max(1, force) if targets is not None else policy.min_repeats,
-                                    base_good + max(1, force) + 1 if targets is not None else policy.max_repeats,
-                                    policy.target_cv)
-                if targets is None and sampling.is_quiet(quiet_cvs, policy):
-                    p = sampling.Policy(1, policy.max_repeats, policy.target_cv)
-                    eta.add(-(policy.min_repeats - 1))
+                p = sampling.cell_policy(policy, cfg, w)
+                if targets is not None:
+                    # A retry is a fresh session that must stand on its own: the cell is rebuilt from
+                    # its rows only (older rows stay on disk for the audit, never merged with these).
+                    force = max(1, int(targets[cfg.name][w.name] or 1))
+                    p = sampling.Policy(max(p.min_repeats, force), max(p.max_repeats, force), p.target_cv)
+                fresh = {} if targets is not None else have
                 attempted = 0
-                while sampling.need_more(list(have.values()), len(have) if targets is None else base_good + attempted, p):
+                while sampling.need_more(list(fresh.values()), len(fresh) if targets is None else attempted, p):
                     rep = max(have, default=-1) + 1
                     t0 = time.time()
-                    row = run_workload(a, server, cfg, model, w, rep, raw_dir, prompts_cache)
-                    if targets is not None:
-                        row["retry"] = 1.0
-                        write_row(raw_dir, row)
-                    have[rep] = row
+                    row = run_workload(a, server, cfg, model, w, rep, raw_dir, prompts_cache,
+                                       session=session, retry_round=int(getattr(a, "retry_round", 0) or 0))
+                    have[rep] = fresh[rep] = row
                     attempted += 1
                     rows.append(row)
                     cfg_rows.append(row)
                     eta.tick()
-                    if attempted > (p.min_repeats if targets is None else 1):
+                    if attempted > p.min_repeats:
                         eta.add(1)
                     spread = sampling.cv([r.get("output_throughput") for r in have.values() if sampling.good(r)])
                     print(f"  {w.label:<36} r{rep} out={row.get('output_throughput', float('nan')):8.1f} tok/s  "
@@ -818,14 +1144,6 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
                           f"pre={row.get('preemptions', float('nan')):.0f}"
                           + (f"  cv={spread:.1%}" if spread == spread else "")
                           + f"  ({time.time() - t0:.0f}s, {eta})")
-                spread_w = sampling.cv([r.get("output_throughput") for r in have.values() if sampling.good(r)])
-                if spread_w == spread_w:
-                    was = sampling.is_quiet(quiet_cvs, policy)
-                    quiet_cvs.append(spread_w)
-                    if not was and sampling.is_quiet(quiet_cvs, policy) and policy.min_repeats > 1:
-                        print(f"  [sampling] {cfg.name} is quiet (run-to-run spread "
-                              f"{max(quiet_cvs):.1%} <= {policy.target_cv / 2:.1%}): 1 repeat for its remaining "
-                              "workloads; the anomaly walk still re-checks outliers")
                 aggregate(run_dir)
             if prof_dir is not None:
                 try:
@@ -834,11 +1152,63 @@ def run_vllm(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: list
                         facts["gpu_busy_pct"] = bd.get("gpu_busy_pct")
                 except Exception as e:  # noqa: BLE001
                     print(f"  [profile] failed: {type(e).__name__}: {e}")
+            if wants_quality(a, cfg, facts) and quality.load(raw_dir, cfg.name) is None:
+                try:
+                    q = quality.run(quality.HTTPBackend(a.port, model), raw_dir / "quality" / f"{cfg.name}.json",
+                                    repeat_agreement=cfg.name in quality.REPEAT_AGREEMENT,
+                                    repeat_gsm=cfg.name == quality.BASELINE)
+                    print(f"  [quality] GSM8K {q['gsm8k_acc']:.1%} ({q['gsm8k_n']})"
+                          + (f", {q['gsm8k_flips']} flips on a second identical run" if "gsm8k_flips" in q else "")
+                          + f", perplexity {math.exp(q['nll']):.3f} on GSM8K solutions  ({q['elapsed_s']:.0f}s)")
+                except Exception as e:  # noqa: BLE001
+                    print(f"  [quality] failed: {type(e).__name__}: {str(e)[:200]}")
         except KeyboardInterrupt:
             print("\n[vllm] interrupted; stopping server and writing partial results")
             server.stop()
+            interrupted = True
             break
         finally:
             server.stop()
         save_summary()
+        if wants_kv_ppl(a, cfg, facts) and quality.load(raw_dir, cfg.name) is not None \
+                and "nll_chunked" not in quality.load(raw_dir, cfg.name):
+            chunked_perplexity(a, run_dir, cfg, server.kv_override_blocks)
+        since_probe, last_cfg = since_probe + 1, cfg.name
+        if targets is not None:
+            continue
+        # capacity: the same anchors at their own (natural) KV pool on the high-concurrency points,
+        # reported in a separate section and never used for attribution
+        if (getattr(a, "capacity_runs", False) and cfg.name in CAPACITY_CONFIGS and pool_mode == "fixed"
+                and facts.get("status") == "ok"
+                and (summary.get("capacity_runs") or {}).get(cfg.name, {}).get("status") != "ok"):   # resume: done
+            cw = capacity_workloads(cwls)
+            if cw:
+                print(f"  [capacity] {cfg.name} again at its own KV pool on {', '.join(w.label for w in cw)}")
+                cf, _ = side_run(a, run_dir, cfg, cw, ref_wl, prompts_cache, subdir="capacity",
+                                 tag=f"{cfg.name}.capacity", pool_blocks=None, reps=sampling.MIN_REPEATS,
+                                 extra=dict(capacity_run=1.0))
+                summary.setdefault("capacity_runs", {})[cfg.name] = dict(
+                    status=cf.get("status"), kv_cache_tokens=cf.get("kv_cache_tokens"),
+                    fixed_pool_tokens=pool, workloads=[w.name for w in cw])
+                save_summary()
+        # a knob that also switched the attention backend: measure the base on the new backend too
+        twins = summary.setdefault("backend_twins", [])
+        for off, on, bk in backend_switches(summary):
+            if any(t["off"] == off and t["on"] == on for t in twins) or off not in by_name:
+                continue
+            twin, existed = twin_config(by_name[off], bk, list(by_name.values()))
+            twins.append(dict(off=off, on=on, backend=bk, twin=twin.name, existing=existed))
+            print(f"  [backend] {off} -> {on} switches the attention backend "
+                  f"({backend_of(summary['server_facts'].get(off))} -> {bk}); same-backend base: {twin.name}"
+                  + ("" if existed else " (queued)"))
+            if not existed and twin.name not in by_name:
+                tw = [w for w in plan_wls.get(on, []) if w.name in {x.name for x in plan_wls.get(off, [])}]
+                by_name[twin.name] = twin
+                plan_wls[twin.name] = tw
+                plan.append((twin, tw))
+                summary["configs"].append(twin.to_dict())
+                eta.add(sum(sampling.cell_policy(policy, twin, w).min_repeats for w in tw) + 1)
+            save_summary()
+    if drift_every and drift_base is not None and since_probe and not interrupted:
+        drift_probe(a, run_dir, drift_base, ref_wl, summary, save_summary, prompts_cache, after=last_cfg)
     return rows

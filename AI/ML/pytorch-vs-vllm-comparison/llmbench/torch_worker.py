@@ -23,12 +23,15 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from typing import Optional
 
 from .metrics import parse_slo, summarize
 from .sweep import OOM_TAG, is_skip_row, load_rows, skip_reason
 from .results import write_row
-from .sampling import Policy, cv, good, is_quiet, need_more
+from .metrics import littles_check
+from .sampling import Policy, cell_policy, cv, good, need_more
 from .util import read_row, write_json
+from . import prompts as P
 from .workloads import PromptSet, Workload, make_prompts, regular_vocab
 
 COMPILE_WARN_S = 1.0
@@ -63,16 +66,48 @@ class CompileLog:
         return len(hit), sum(min(e, t1) - max(s, t0) for s, e in hit)
 
 
+class GraphCounter:
+    """CUDA graph captures and replays, counted on torch.cuda.CUDAGraph itself: transformers'
+    continuous-batching graphs and torch.compile's cudagraph trees both go through it. The
+    functional check's evidence that a 'CUDA graphs' knob actually replays graphs."""
+
+    def __init__(self):
+        self.captures = self.replays = 0
+        try:
+            import torch
+            G = torch.cuda.CUDAGraph
+            end, replay = G.capture_end, G.replay
+            me = self
+
+            def capture_end(self_, *a, **k):
+                me.captures += 1
+                return end(self_, *a, **k)
+
+            def replay_(self_, *a, **k):
+                me.replays += 1
+                return replay(self_, *a, **k)
+
+            G.capture_end, G.replay = capture_end, replay_
+            self.ok = True
+        except Exception:  # noqa: BLE001
+            self.ok = False
+
+
 def release_gpu(model, compiled: bool) -> None:
     """Free what the previous workload left on the GPU. transformers keeps the static KV cache it
     allocated for the last shape on the model, and torch.compile(mode=reduce-overhead) keeps a CUDA
     graph memory pool per captured shape. Across a sweep of shapes these stack up until perfectly
     feasible batches OOM. Compiled graphs are dropped too: the next workload recompiles during its
-    own (unmeasured) warmup batch."""
+    own (unmeasured) warmup batch.
+
+    `_previous_max_cache_length` matters most: transformers (5.x) sizes every new static cache to
+    at least the longest one this model ever had, so without dropping it each workload after the
+    reference attended over the reference's cache length, with the full-length mask that makes
+    SDPA expand K/V to all query heads every step (pt_static at in256/c8: 132 tok/s, 286 without)."""
     import gc
 
     import torch
-    for attr in ("_cache", "_static_cache", "_past_key_values"):
+    for attr in ("_cache", "_static_cache", "_past_key_values", "_previous_max_cache_length"):
         if hasattr(model, attr):
             try:
                 delattr(model, attr)
@@ -153,16 +188,17 @@ def run_static(model, draft, pt: dict, w: Workload, prompts: PromptSet, pad_id: 
         sync()
         t0 = time.perf_counter()
         with torch.inference_mode():
-            model.generate(input_ids=ids, attention_mask=mask, streamer=clock, max_new_tokens=steps,
-                           min_new_tokens=steps, **gen)
+            out = model.generate(input_ids=ids, attention_mask=mask, streamer=clock, max_new_tokens=steps,
+                                 min_new_tokens=steps, **gen)
         sync()
         t1 = time.perf_counter()
         if not keep:
             return []
         times = clock.times or [t1]
+        gen_ids = out[:, L:].tolist()
         # every request leaves with the batch (t1); only its own tokens count as output
-        return [dict(submit=t0, first=times[0], token_times=times[:o], end=t1, n_in=len(s), n_out=o)
-                for s, o in zip(seqs, outs)]
+        return [dict(submit=t0, first=times[0], token_times=times[:o], end=t1, n_in=len(s), n_out=o, idx=i,
+                     out_ids=g[:o]) for i, s, o, g in zip(idx, seqs, outs, gen_ids)]
 
     tw = time.perf_counter()
     one(list(range(B)), keep=False)                        # warmup: compile + graph capture
@@ -182,6 +218,19 @@ def run_static(model, draft, pt: dict, w: Workload, prompts: PromptSet, pad_id: 
 # continuous batching
 # ----------------------------------------------------------------------------
 
+PT_QUALITY_BASELINE = "pt_sdpa"      # bf16 reference on the PyTorch side (numerics of the HF path)
+
+
+def max_overlap(spans: list[tuple[float, float]]) -> int:
+    """Most intervals open at once (submit -> end)."""
+    ev = sorted([(s, 1) for s, _ in spans] + [(e, -1) for _, e in spans], key=lambda x: (x[0], x[1]))
+    cur = best = 0
+    for _, d in ev:
+        cur += d
+        best = max(best, cur)
+    return best
+
+
 def cb_config(cb_opts: dict, C: int, kv_tokens: int, dev: str, facts: dict):
     """ContinuousBatchingConfig with only the options this transformers version accepts; the rest
     are recorded in facts['cb_dropped'] so the functional check can flag a knob that didn't apply."""
@@ -194,8 +243,9 @@ def cb_config(cb_opts: dict, C: int, kv_tokens: int, dev: str, facts: dict):
     kw.setdefault("default_compile_level", 0)
     kw["max_requests_per_batch"] = C
     size_kw = "page_size" if "page_size" in params else "block_size"    # renamed in transformers 5.19
-    if kv_tokens:            # same KV capacity (tokens) as the vLLM default had: a fair fight
+    if kv_tokens:            # the run's fixed KV pool (tokens), same as every vLLM config
         kw.update({size_kw: 256, "num_blocks": max(1, math.ceil(kv_tokens / 256))})
+        facts.update(kv_pool="fixed", kv_pool_tokens=kv_tokens, kv_cache_tokens=256 * max(1, math.ceil(kv_tokens / 256)))
     if dev == "cpu":         # the auto-sizer reads free GPU memory; size explicitly for CPU tests
         kw.update({size_kw: 256, "num_blocks": kw.get("num_blocks", 512)})
         kw.setdefault("max_batch_tokens", int(os.environ.get("PT_CPU_MBT", 8192)))
@@ -237,11 +287,17 @@ def run_cb(model, pt: dict, w: Workload, prompts: PromptSet, kv_tokens: int, dev
     tw = time.perf_counter()
     if hasattr(mgr, "warmup"):
         mgr.warmup()                                      # pre-capture CUDA graphs
-    # Every request is queued BEFORE the manager starts (adding requests while the background loop
-    # schedules races with it and can produce an empty step in transformers 5.19).
-    for i, (p, o) in enumerate(zip(prompts.ids, prompts.out_lens)):
-        mgr.add_request(input_ids=p, request_id=f"{'w' if i < C else 'm'}{i}", max_new_tokens=o,
-                        record_timestamps=True, eos_token_id=-1)
+    # Closed loop, like `vllm bench --max-concurrency C`: C requests in flight, the next one is
+    # submitted when one finishes. created_time (stamped by add_request) is the submission time, so
+    # TTFT includes any wait for the scheduler. The first C (the warmup wave) are queued before the
+    # manager starts.
+    def add(i: int) -> None:
+        mgr.add_request(input_ids=prompts.ids[i], request_id=f"{'w' if i < C else 'm'}{i}",
+                        max_new_tokens=prompts.out_lens[i], record_timestamps=True, eos_token_id=-1)
+
+    nxt = min(C, len(prompts))
+    for i in range(nxt):
+        add(i)
     mgr.start()
     results = {}
     try:
@@ -253,7 +309,12 @@ def run_cb(model, pt: dict, w: Workload, prompts: PromptSet, kv_tokens: int, dev
                 continue
             if getattr(res, "error", None):
                 raise RuntimeError(f"request failed: {res.error}")
+            if res.request_id in results:
+                continue
             results[res.request_id] = res
+            if nxt < len(prompts):
+                add(nxt)
+                nxt += 1
     finally:
         try:
             mgr.stop(block=True, timeout=120)
@@ -264,16 +325,20 @@ def run_cb(model, pt: dict, w: Workload, prompts: PromptSet, kv_tokens: int, dev
         if not rid.startswith("m"):
             continue
         ts = r.timestamps or []
-        start = r.lifespan[0] if r.lifespan and r.lifespan[0] > 0 else r.created_time
+        start = r.created_time                       # submission (add_request), not first scheduled
         end = ts[-1] if ts else (r.lifespan[1] if r.lifespan and r.lifespan[1] > 0 else start)
         reqs.append(dict(submit=start, first=ts[0] if ts else end, token_times=ts, end=end,
-                         n_in=len(r.prompt_ids) if r.prompt_ids else 0, n_out=len(r.generated_tokens)))
+                         n_in=len(r.prompt_ids) if r.prompt_ids else 0, n_out=len(r.generated_tokens),
+                         idx=int(rid[1:]), out_ids=list(r.generated_tokens)))
+    reqs.sort(key=lambda r: r["idx"])
     if len(reqs) < n_meas:
         raise RuntimeError(f"only {len(reqs)} of {n_meas} measured requests returned")
     warm_end = max((r.lifespan[1] for rid, r in results.items()
                     if rid.startswith("w") and r.lifespan and r.lifespan[1] > 0), default=tw)
     duration = max(r["end"] for r in reqs) - min(r["submit"] for r in reqs)
-    return dict(reqs=reqs, duration=duration, warmup_s=warm_end - tw,
+    spans = [(r.created_time, r.lifespan[1] if r.lifespan and r.lifespan[1] > 0 else r.created_time)
+             for r in results.values()]
+    return dict(reqs=reqs, duration=duration, warmup_s=warm_end - tw, max_inflight=max_overlap(spans),
                 compiled=(pt.get("cb", {}).get("default_compile_level", 0) or 0) > 0 and dev == "cuda")
 
 
@@ -285,6 +350,45 @@ _FAKE_SPEED = {"pt_eager": 0.35, "pt_sdpa": 0.45, "pt_static": 0.5, "pt_compile_
                "pt_optimized": 0.95, "pt_quant_int4": 0.9, "pt_kernels": 0.55, "pt_assisted": 0.6, "pt_cb": 0.7,
                "pt_cb_noprefix": 0.66, "pt_cb_chunk_small": 0.68, "pt_cb_compile": 0.8, "pt_cb_graphs": 0.85,
                "pt_serve_optimized": 1.0}
+
+
+def pt_quant_name(quant: str, cc: float) -> str:
+    """The torchao config a PyTorch config's `quant` resolves to on a card of compute capability cc:
+    int4 weight-only as asked, else hardware.arch_choices (FP8 W8A8 on sm_89+, int8 W8A8 below)."""
+    if quant == "int4":
+        return "Int4WeightOnlyConfig"
+    from .hardware import arch_choices
+    return arch_choices(cc)["pt_quant"]
+
+
+QUANT_LABELS = {"Float8DynamicActivationFloat8WeightConfig": "torchao FP8 W8A8 (dynamic activation)",
+                "Int8DynamicActivationInt8WeightConfig": "torchao int8 W8A8 (dynamic activation)",
+                "Int8WeightOnlyConfig": "torchao int8 weight-only (W8A16)",
+                "Int4WeightOnlyConfig": "torchao int4 weight-only"}
+
+
+def make_quant(tq, name: str):
+    return tq.Int4WeightOnlyConfig(group_size=128) if name == "Int4WeightOnlyConfig" else getattr(tq, name)()
+
+
+def probe_quant(tq, quantize_, name: str, k: int, n: int, dtype, dev: str) -> Optional[str]:
+    """None if `name` runs a compiled decode-shaped Linear (k -> n) at M=1 and M=4, else the error.
+    Catches configs whose kernels can't take decode batches (int8 W8A8: torch._int_mm needs M > 16)."""
+    import torch
+    try:
+        m = torch.nn.Sequential(torch.nn.Linear(k, n, bias=False, device=dev, dtype=dtype))
+        quantize_(m, make_quant(tq, name))
+        f = torch.compile(m)
+        with torch.no_grad():
+            for rows in (1, 4):
+                f(torch.randn(rows, k, device=dev, dtype=dtype))
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        return None
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}"
+    finally:
+        torch._dynamo.reset()
 
 
 def fake_result(cfg_name: str, w: Workload, rep: int, seed: int) -> dict:
@@ -337,6 +441,10 @@ def main() -> None:
     p.add_argument("--max-repeats", type=int, default=3)
     p.add_argument("--target-cv", type=float, default=0.05)
     p.add_argument("--profile", action="store_true")
+    p.add_argument("--session-id", default="")
+    p.add_argument("--no-quality", dest="quality", action="store_false")
+    p.add_argument("--retry-round", type=int, default=0)
+    p.add_argument("--smi-ids", default="", help="nvidia-smi indices of this worker's GPUs (clock sampling)")
     a = p.parse_args()
 
     from .configs import Config
@@ -366,9 +474,12 @@ def main() -> None:
         pad_id = 100
         facts.update(torch="fake", compiled=bool(pt.get("compile") or pt.get("cb", {}).get("default_compile_level")),
                      quant=pt.get("quant"), kernels=bool(pt.get("kernels")))
+        if pt.get("quant"):
+            fcc = float(json.loads(os.environ.get("LLMBENCH_FAKE_HW") or "{}").get("cc", 9.0))
+            facts["quant_config"] = pt_quant_name(pt["quant"], fcc)
         for k, v in pt.get("cb", {}).items():
             facts[f"cb_{k}"] = v
-        clog = None
+        clog = graphs = None
     else:
         import torch
         import transformers
@@ -379,6 +490,7 @@ def main() -> None:
         dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(a.dtype, torch.bfloat16)
         facts.update(torch=torch.__version__, transformers=transformers.__version__)
         clog = CompileLog()
+        graphs = GraphCounter()
         t0 = time.perf_counter()
         # device_map needs `accelerate`; without it (single GPU only) load on CPU, then move
         direct = dev == "cuda" and (a.tp > 1 or has_accelerate())
@@ -408,15 +520,26 @@ def main() -> None:
             if pt.get("quant"):
                 from torchao.quantization import quantize_
                 cc = torch.cuda.get_device_capability() if dev == "cuda" else (0, 0)
-                if pt["quant"] == "int4":
-                    from torchao.quantization import Int4WeightOnlyConfig
-                    q = Int4WeightOnlyConfig(group_size=128)
-                elif cc >= (8, 9):
-                    from torchao.quantization import Float8DynamicActivationFloat8WeightConfig
-                    q = Float8DynamicActivationFloat8WeightConfig()
-                else:
-                    from torchao.quantization import Int8WeightOnlyConfig
-                    q = Int8WeightOnlyConfig()
+                # by compute capability (pt_quant_name -> hardware.arch_choices): FP8 W8A8 where there
+                # are FP8 tensor cores (sm_89+), int8 W8A8 (dynamic activation quant, int8 tensor cores)
+                # below. int8 weight-only was tried first on sm_86 and collapsed above batch 1
+                # (0.22x pt_compile at the reference; TPOT 80 ms at c4 vs 10 ms at c1).
+                import torchao.quantization as tq
+                fcc = float(f"{cc[0]}.{cc[1]}")
+                name = pt_quant_name(pt["quant"], fcc)
+                if pt["quant"] != "int4" and dev == "cuda":
+                    from .hardware import arch_choices
+                    tc0 = getattr(model.config, "text_config", model.config)
+                    skipped = []
+                    for cand in arch_choices(fcc)["pt_quant_candidates"]:
+                        err = probe_quant(tq, quantize_, cand, tc0.hidden_size, tc0.intermediate_size, dtype, dev)
+                        if err is None:
+                            name = cand
+                            break
+                        skipped.append(f"{cand}: {err}")
+                        print(f"PT| [quant] {cand} can't run a compiled decode-shaped Linear: {err}", flush=True)
+                    facts["quant_probe"] = dict(chosen=name, skipped=skipped)
+                q = make_quant(tq, name)
                 # Linear layers only, lm_head excluded: vLLM's --quantization fp8 leaves lm_head in BF16
                 # too, and on tied-embedding models (Qwen3 <= 4B) quantizing it breaks the tie and needs
                 # a 1.45 GiB fp32 temporary for Qwen3-4B's 152k x 2560 head (OOMed a 16 GB card).
@@ -425,6 +548,9 @@ def main() -> None:
                 quantize_(model, q, filter_fn=lambda m, fqn: isinstance(m, torch.nn.Linear)
                           and not fqn.endswith("lm_head"))
                 facts["quant"] = type(q).__name__ + " (Linear layers, lm_head kept BF16)"
+                facts["quant_config"] = type(q).__name__
+                facts["quant_label"] = QUANT_LABELS.get(type(q).__name__, type(q).__name__)
+                print(f"PT| [quant] pt quant: {facts['quant_label']} ({type(q).__name__})", flush=True)
         except Exception as e:  # noqa: BLE001
             facts.update(status="failed", error=f"load: {type(e).__name__}: {str(e)[:300]}")
             write_facts()
@@ -449,7 +575,6 @@ def main() -> None:
             return 2 * tc.num_hidden_layers * kvh * hd * dtype.itemsize * B * L / 2**30
 
     policy = Policy(a.min_repeats, a.max_repeats, a.target_cv)
-    quiet_cvs: list[float] = []
     try:   # every workload of the run (this worker may only have the remaining ones), for sweep-stop
         all_wls = [Workload.from_dict(x) for x in json.loads((run_dir / "summary.json").read_text())["workloads"]]
     except Exception:  # noqa: BLE001
@@ -481,31 +606,42 @@ def main() -> None:
             write_row(raw, row)
             print(f"PT| {w.label:<36} skipped: {reason}", flush=True)
             continue
-        if targets is None:
-            pol, attempted0 = policy, len(have)
-            if is_quiet(quiet_cvs, policy):
-                pol = Policy(1, policy.max_repeats, policy.target_cv)
-        else:
-            base_good = sum(1 for r in have.values() if good(r))
-            extra = max(1, int(targets.get(w.name, 1)))
-            pol, attempted0 = Policy(base_good + extra, base_good + extra + 1, policy.target_cv), base_good
+        pol = cell_policy(policy, cfg, w)
+        if targets is not None:
+            # a retry is a fresh session: the cell is rebuilt from its own rows only
+            force = max(1, int(targets.get(w.name, 1)))
+            pol = Policy(max(pol.min_repeats, force), max(pol.max_repeats, force), policy.target_cv)
+        fresh = have if targets is None else {}
+        attempted0 = len(have) if targets is None else 0
         attempted = 0
-        while need_more(list(have.values()), attempted0 + attempted, pol):
+        while need_more(list(fresh.values()), attempted0 + attempted, pol):
             rep = max(have, default=-1) + 1
             row = base_row(cfg, w, a.model, rep, gpu_count)
+            row.update(session_id=a.session_id, retry_round=float(a.retry_round))
             gpu_oom = False
+            sampler = None
             t_wall = time.perf_counter()
+            replays0 = graphs.replays if graphs is not None else 0
             prof_path = None
             try:
                 if not fake and dev == "cuda":
                     torch.cuda.empty_cache()
                     torch.cuda.reset_peak_memory_stats()
-                n = w.num_prompts + w.concurrency                    # + one warmup batch / wave
-                prompts = make_prompts(w, n, vocab, a.seed + 1000 * rep, tokenizer=tok) if not fake else None
+                prompts = None
+                if not fake:
+                    # one warmup batch / wave (its own prompts), then the workload's fixed prompt set:
+                    # the same one every repeat, every config and the vLLM side measure
+                    meas = P.prompt_set(w, w.num_prompts, a.seed, a.model, vocab, tokenizer=tok,
+                                        cache_dir=run_dir / "prompts", need_ids=True)
+                    warm = make_prompts(w, w.concurrency, vocab, a.seed + 999, tokenizer=tok)
+                    prompts = PromptSet(ids=warm.ids + meas.ids, texts=[], out_lens=warm.out_lens + meas.out_lens)
+                    row["prompt_hash"] = meas.hash
                 profile_fn = None
                 if a.profile and w.kind == "reference" and rep == 0 and not fake:
                     prof_path = run_dir / "profiles" / cfg.name / "trace.json"
                     profile_fn = make_profiler(prof_path, dev)
+                from .hardware import GpuSampler
+                sampler = GpuSampler([x for x in a.smi_ids.split(",") if x] if not fake else None).__enter__()
                 if fake:
                     res = fake_result(cfg.name, w, rep, a.seed)
                 elif pt["mode"] == "generate":
@@ -532,10 +668,30 @@ def main() -> None:
                         profile_fn(lambda: run_cb(model, pt, w, PromptSet(prompts.ids[:2 * w.concurrency], [],
                                                                        prompts.out_lens[:2 * w.concurrency]),
                                                   a.kv_tokens, dev, {}))
+                sampler.__exit__(None, None, None)
+                row.update(sampler.summary)
                 row.update(summarize(res["reqs"], res["duration"], slo))
+                outs = [r.get("out_ids") for r in res["reqs"]]
+                if not fake and all(o is not None for o in outs) and outs:
+                    first = w.concurrency          # prompt index i of the run = index i - C of the set
+                    texts: list = [None] * w.num_prompts
+                    for r in res["reqs"]:
+                        if 0 <= r["idx"] - first < w.num_prompts:
+                            texts[r["idx"] - first] = tok.decode(r["out_ids"]) if tok is not None else None
+                    P.save_outputs(raw, cfg.name, w.name, rep, texts,
+                                   dict(prompt_hash=row.get("prompt_hash"),
+                                        ids=[r["out_ids"] for r in res["reqs"]],
+                                        idx=[r["idx"] - first for r in res["reqs"]]))
+                    row.update(P.output_stats(outs))
+                    row["outputs_saved"] = 1.0
                 row.update(warmup_s=round(res["warmup_s"], 1), batches_measured=res.get("batches"),
                            num_prompts=len(res["reqs"]), bench_rc=0.0, client="pytorch")
+                if res.get("max_inflight") is not None:
+                    row["max_inflight"] = float(res["max_inflight"])
+                row.update(littles_check(row, w))
                 compiled_any |= bool(res.get("compiled"))
+                if graphs is not None and graphs.ok:
+                    row["cuda_graph_replays"] = float(graphs.replays - replays0)
                 if clog is not None and clog.ok and res["reqs"]:
                     nc, cs = clog.within(min(r["submit"] for r in res["reqs"]), max(r["end"] for r in res["reqs"]))
                     row.update(compiles_in_measure=nc, compile_s_in_measure=round(cs, 1))
@@ -556,13 +712,15 @@ def main() -> None:
                         os.environ.get("LLMBENCH_FAKE_OOM") or os.environ.get("LLMBENCH_FAKE_OOM_ABOVE")))
             if not fake and dev == "cuda":
                 row["peak_mem_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+            if sampler is not None:
+                sampler.__exit__(None, None, None)          # no-op when the measured path closed it
             row["bench_wall_s"] = time.perf_counter() - t_wall
             if targets is not None:
                 row["retry"] = 1.0
             for k in ("preemptions", "prefix_hit_rate", "spec_accept_rate"):
                 row.setdefault(k, float("nan"))
             write_row(raw, row)
-            have[rep] = row
+            have[rep] = fresh[rep] = row
             attempted += 1
             if gpu_oom:
                 facts["restarted_after_oom"] = facts.get("restarted_after_oom", 0) + 1
@@ -590,12 +748,29 @@ def main() -> None:
                       f"tpot50={row['median_tpot_ms']:6.2f}ms" + (f"  cv={spread:.1%}" if spread == spread else "")
                       + f"  ({row['bench_wall_s']:.0f}s){rc}", flush=True)
 
-        sw = cv([r.get("output_throughput") for r in have.values() if good(r)])
-        if sw == sw:
-            quiet_cvs.append(sw)
+
+    if not fake and a.quality and targets is None and pt.get("mode") == "generate" and draft is None:
+        from . import quality
+        from .attribution import is_quantized
+        if (cfg.name == PT_QUALITY_BASELINE or is_quantized(cfg.to_dict(), facts)) \
+                and quality.load(raw, cfg.name) is None and tok is not None:
+            try:
+                if dev == "cuda":
+                    release_gpu(model, compiled=bool(pt.get("compile")))
+                gk = {"cache_implementation": "static"} if pt.get("cache") == "static" else {}
+                q = quality.run(quality.HFBackend(model, tok, dev, dict(gk, disable_compile=True)),
+                                raw / "quality" / f"{cfg.name}.json",
+                                repeat_agreement=cfg.name in quality.REPEAT_AGREEMENT)
+                print(f"PT| [quality] GSM8K {q['gsm8k_acc']:.1%} ({q['gsm8k_n']}), perplexity "
+                      f"{math.exp(q['nll']):.3f}  ({q['elapsed_s']:.0f}s)", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"PT| [quality] failed: {type(e).__name__}: {str(e)[:200]}", flush=True)
 
     facts["compiled"] = compiled_any if not fake else facts.get("compiled")
+    if graphs is not None and graphs.ok:
+        facts.update(cuda_graph_captures=graphs.captures, cuda_graph_replays=graphs.replays)
     if clog is not None and clog.ok:
+        facts["compile_events"] = len(clog.spans)
         facts.update(compiles_in_measure=compiles_total, compile_s_in_measure=round(compile_s_total, 1))
     if not fake and dev == "cuda":
         facts["peak_mem_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)

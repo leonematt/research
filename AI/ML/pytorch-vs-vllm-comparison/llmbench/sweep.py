@@ -6,8 +6,11 @@ ascending order, and each config stops a shape as soon as going higher can't tel
   out of memory   a concurrency ran out of memory (PyTorch static batching): every larger one
                   would too, so they're skipped;
   saturated       the last step up gained < SATURATION_GAIN throughput while the engine was
-                  preempting requests (vLLM queues instead of failing): larger concurrencies only
-                  measure a longer waiting line, so they're skipped.
+                  preempting requests (vLLM queues instead of failing), or, for an engine that
+                  queues without a preemption counter (transformers continuous batching), any flat
+                  step: larger concurrencies only measure a longer waiting line, so they're skipped.
+                  Static batching (generate()) has no queue, so a flat or falling step there is a
+                  property of the kernels at that batch size, not saturation: only OOM stops it.
 
 Skipped points are written as rows with status "skipped" and the reason, so tables and charts show
 where each config hit its limit instead of a silent gap.
@@ -65,13 +68,14 @@ def skip_reason(w, rows_by_wl: dict[str, list[dict]], wls_by_name: dict) -> Opti
         g = [r for r in rows if _good(r)]
         if g:
             pre = [r.get("preemptions") for r in g if is_num(r.get("preemptions"))]
+            static = any(is_num(r.get("batches_measured")) for r in g)     # generate(): no queue
             good_pts.append((c, statistics.median(r["output_throughput"] for r in g),
-                             max(pre) if pre else None))      # None: the engine reports no preemptions
+                             max(pre) if pre else None, static))   # None: the engine reports no preemptions
     if len(good_pts) >= 2:
-        (c1, t1, _), (c2, t2, p2) = good_pts[-2], good_pts[-1]
-        if t1 > 0 and t2 < (1 + SATURATION_GAIN) * t1:
+        (c1, t1, _, _), (c2, t2, p2, static) = good_pts[-2], good_pts[-1]
+        if t1 > 0 and t2 < (1 + SATURATION_GAIN) * t1 and not static:
             if p2 is None:       # transformers CB queues internally and exposes no counter: flat is enough
-                return f"saturated: c={c1}->{c2} gained {t2 / t1 - 1:+.0%} throughput (requests queue for KV space)"
+                return f"saturated: c={c1}->{c2} gained {t2 / t1 - 1:+.0%} throughput; higher concurrency not measured"
             if p2 > 0:
                 return f"saturated: c={c1}->{c2} gained {t2 / t1 - 1:+.0%} throughput with {p2:.0f} preemptions"
     return None

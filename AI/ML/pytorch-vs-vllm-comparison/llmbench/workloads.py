@@ -243,6 +243,7 @@ class PromptSet:
     ids: list[list[int]] = field(default_factory=list)     # token ids (empty lists when text-only)
     texts: list[str] = field(default_factory=list)         # text prompts (text workloads)
     out_lens: list[int] = field(default_factory=list)
+    hash: str = ""                                          # prompts.prompt_hash of the set as generated
 
     def __len__(self) -> int:
         return len(self.out_lens)
