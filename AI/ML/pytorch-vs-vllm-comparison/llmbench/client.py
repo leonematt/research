@@ -39,6 +39,7 @@ def _one(host: str, port: int, model: str, prompt, out_len: int, timeout: float)
         if resp.status != 200:
             raise RequestError(f"HTTP {resp.status}: {resp.read()[:200]!r}")
         times: list[float] = []
+        parts: list[str] = []
         n_out = n_in = None
         for raw in resp:                       # server-sent events, one `data:` line per chunk
             line = raw.strip()
@@ -54,6 +55,7 @@ def _one(host: str, port: int, model: str, prompt, out_len: int, timeout: float)
                 n_in = usage.get("prompt_tokens", n_in)
             if obj.get("choices"):
                 times.append(time.perf_counter())
+                parts.append(obj["choices"][0].get("text") or "")
         t_end = time.perf_counter()
     finally:
         conn.close()
@@ -61,24 +63,28 @@ def _one(host: str, port: int, model: str, prompt, out_len: int, timeout: float)
         raise RequestError("no tokens streamed")
     n_out = int(n_out if n_out is not None else len(times))
     n_in = int(n_in if n_in is not None else (len(prompt) if isinstance(prompt, list) else 0))
-    return dict(submit=t_submit, first=times[0], token_times=times, end=t_end, n_in=n_in, n_out=n_out)
+    return dict(submit=t_submit, first=times[0], token_times=times, end=t_end, n_in=n_in, n_out=n_out,
+                text="".join(parts))
 
 
 def run(host: str, port: int, model: str, prompts: PromptSet, concurrency: int, mode: str = "closed",
         timeout: float = 1800.0, on_progress=None) -> dict:
-    """Send every prompt; returns dict(reqs, duration, n_errors, errors)."""
+    """Send every prompt; returns dict(reqs, duration, n_errors, errors, texts). `texts[i]` is what
+    prompt i generated (None if it failed), in prompt order."""
     n = len(prompts)
-    items = [(prompts.ids[i] if prompts.ids else prompts.texts[i], prompts.out_lens[i]) for i in range(n)]
+    items = [(i, prompts.ids[i] if prompts.ids else prompts.texts[i], prompts.out_lens[i]) for i in range(n)]
+    texts: list = [None] * n
     reqs: list[dict] = []
     errors: list[str] = []
     lock = threading.Lock()
 
     def work(item):
-        prompt, out_len = item
+        i, prompt, out_len = item
         try:
             r = _one(host, port, model, prompt, out_len, timeout)
             with lock:
                 reqs.append(r)
+                texts[i] = r["text"]
         except Exception as e:  # noqa: BLE001
             with lock:
                 errors.append(f"{type(e).__name__}: {e}"[:200])
@@ -97,7 +103,7 @@ def run(host: str, port: int, model: str, prompts: PromptSet, concurrency: int, 
     if not reqs:
         raise RequestError(f"all {n} requests failed; first error: {errors[0] if errors else '?'}")
     duration = max(r["end"] for r in reqs) - min(r["submit"] for r in reqs)
-    return dict(reqs=reqs, duration=duration or wall, n_errors=len(errors), errors=errors[:5])
+    return dict(reqs=reqs, duration=duration or wall, n_errors=len(errors), errors=errors[:5], texts=texts)
 
 
 def warmup(host: str, port: int, model: str, prompts: PromptSet, k: int, timeout: float = 600.0) -> None:

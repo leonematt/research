@@ -125,8 +125,15 @@ def unit() -> None:
           and tailor.oom_kind("torch.OutOfMemoryError: CUDA out of memory") == "device", "memory failures classified")
     sc = Config("x", "vllm", "component", [], "", args=["--gpu-memory-utilization", "0.62"])
     check(tailor.lower_gpu_mem(sc, 0.78, raise_=True) == 0.66, "cache-starved retry raises the fraction")
-    check(not sampling.is_quiet([0.0], sampling.Policy(2, 4, 0.05)) and sampling.is_quiet([0.0, 0.01], sampling.Policy(2, 4, 0.05))
-          and not sampling.is_quiet([0.0, 0.04], sampling.Policy(2, 4, 0.05)), "quiet config detected after 2 calm workloads")
+    from llmbench.configs import Config
+    from llmbench.workloads import Workload as _W
+    _plain = Config("x", "vllm", "component", [], "k")
+    _spec = Config("s", "vllm", "component", [], "k", args=["--speculative-config", "{}"])
+    _p = sampling.Policy(1, 1, 0.05)
+    check(sampling.cell_policy(_p, _plain, _W("a", 256, 64, 8, 8)).min_repeats == 2
+          and sampling.cell_policy(_p, _plain, _W("b", 256, 64, 2, 8)).min_repeats == 3
+          and sampling.cell_policy(_p, _spec, _W("c", 256, 64, 8, 8)).min_repeats == 3,
+          "repeat floors: 2 per cell, 3 at c<=2 and for speculative configs")
     kept, dropped = tailor.fit_workloads(build_workloads("standard", 8192, quiet=True), card, 4.0, quiet=True,
                                          drop_grid=True)
     keep_all, none = tailor.fit_workloads(build_workloads("standard", 8192, quiet=True), card, 4.0, quiet=True)
@@ -168,8 +175,11 @@ def unit() -> None:
     rows2 = {"c1": ok(90), "c2": ok(170), "c4": ok(320), "c8": ok(500), "c16": ok(800), "c32": ok(1400, 5)}
     check(sweep.skip_reason(by["c64"], rows2, by) is None, "still scaling -> keep going even with some preemption")
     cb = lambda thr: [dict(output_throughput=thr, preemptions=float("nan"))]      # transformers CB: no counter
-    check("queue" in (sweep.skip_reason(by["c128"], {"c16": cb(560), "c32": cb(640), "c64": cb(654)}, by) or ""),
+    check("saturated" in (sweep.skip_reason(by["c128"], {"c16": cb(560), "c32": cb(640), "c64": cb(654)}, by) or ""),
           "continuous batching without a preemption counter: flat throughput alone -> skip")
+    st = lambda thr: [dict(output_throughput=thr, preemptions=float("nan"), batches_measured=4.0)]   # generate()
+    check(sweep.skip_reason(by["c4"], {"c1": st(60), "c2": st(29)}, by) is None,
+          "static batching: a falling step is the kernel at that batch size, not saturation -> keep going")
     check(sweep.skip_reason(by["c64"], {"c16": cb(400), "c32": cb(640)}, by) is None, "...but not while still scaling")
     tmpd = Path(tempfile.mkdtemp())
     (tmpd / "x__w__r0.row.json").write_text("")
@@ -264,6 +274,36 @@ def unit() -> None:
     shutil.rmtree(run)
     shutil.rmtree(tmp)
 
+    print("unit: attribution (NOOP / UNVERIFIED / reference choice)")
+    from llmbench import attribution as at
+    base = {"cfg_cudagraph_mode": "FULL_AND_PIECEWISE", "attention_backend": "FLASH_ATTN attention", "status": "ok",
+            "gpu_mem_used": 0.8, "cfg_quantization": "None", "cfg_kv_cache_dtype": "auto"}
+    cfgs = [dict(name="vllm_default", engine="vllm", tier="default", args=[]),
+            dict(name="attn_fa", engine="vllm", tier="component", args=["--attention-backend", "FLASH_ATTN"],
+                 verify=[["attention_backend", "has", "flash", "fa"]]),
+            dict(name="bs32", engine="vllm", tier="component", args=["--block-size", "32"]),
+            dict(name="bs64", engine="vllm", tier="component", args=["--block-size", "64"]),
+            dict(name="pw", engine="vllm", tier="component", args=["--compilation-config", "{}"], verify=[["x"]]),
+            dict(name="o1", engine="vllm", tier="component", args=["-O1"])]
+    facts = {c["name"]: dict(base) for c in cfgs}
+    facts["attn_fa"]["attention_backend"] = "FLASH_ATTN"            # same backend, other log line
+    facts["pw"]["cfg_cudagraph_mode"] = facts["o1"]["cfg_cudagraph_mode"] = "PIECEWISE"
+    pairs = at.config_pairs({"configs": cfgs, "server_facts": facts})
+    st = lambda a, b: at.comparison_status(a, b, pairs)[0]  # noqa: E731
+    check(st("vllm_default", "attn_fa") == "NOOP", "flag that resolves to the default's state is NOOP")
+    check(st("vllm_default", "bs32") == "UNVERIFIED" and st("bs32", "bs64") == "UNVERIFIED",
+          "unreadable flag is UNVERIFIED, and differing values of it are not NOOP")
+    check(st("o1", "vllm_default") == "NOOP" and st("vllm_default", "pw") == "verified",
+          "a config equal to another (verified) config's state is NOOP against third configs")
+    df = pd.DataFrame([dict(config=c, workload=f"w{k}", workload_label=f"in1/out1/c{k}", kind="grid", status="ok",
+                            engine="vllm", input_len=1, output_len=1, concurrency=k,
+                            max_preemptions=(3.0 if k == 32 and c != "fp8" else 0.0))
+                       for c in ("vllm_default", "bs32", "fp8") for k in (8, 16, 32)])
+    facts["fp8"] = dict(base, cfg_quantization="fp8")
+    ref = at.choose_reference(df, {"configs": cfgs + [dict(name="fp8", engine="vllm", tier="component", args=[])],
+                                   "server_facts": facts, "reference": [1, 1, 32], "reference_label": "in1/out1/c32"})
+    check(ref["label"] == "in1/out1/c16", "reference = largest workload with no bf16 preemptions (FP8 ignored)")
+
 
 def e2e() -> None:
     print("e2e: fake vLLM + synthetic PyTorch, injected anomalies")
@@ -272,7 +312,8 @@ def e2e() -> None:
                LLMBENCH_ROOT=str(ROOT), LLMBENCH_FAKE_TORCH="1",
                LLMBENCH_FAKE_HW='{"name": "NVIDIA H100 80GB HBM3", "gib": 80, "n": 1, "cc": 9.0, "no_smi": true}',
                FAKE_VLLM_SLOW="--block-size", FAKE_VLLM_REJECT="--no-enable-chunked-prefill",
-               LLMBENCH_FAKE_FAIL="pt_cb:mixed", PYTHONPATH=str(ROOT), FAKE_VLLM_STARVE_BELOW="0.90")
+               LLMBENCH_FAKE_FAIL="pt_cb:mixed", PYTHONPATH=str(ROOT), FAKE_VLLM_STARVE_BELOW="0.90",
+               LLMBENCH_QUALITY_N="8", LLMBENCH_FAKE_GSM="1")
     env.pop("LLMBENCH_VLLM_VERSION", None)
     cmd = [sys.executable, "-m", "llmbench", "run", "--preset", "check", "--min-repeats", "2", "--max-repeats", "4",
            "--retry-rounds", "1", "--profile", "--out", str(out), "--port", "18099", "--settle-s", "0",
@@ -310,9 +351,11 @@ def e2e() -> None:
     ok_rule = True
     for _, g in allr[(allr["config"] == "block_size_32") & (allr["status"] == "ok")].groupby("workload"):
         thr = list(g.sort_values("repeat")["output_throughput"])
-        if len(thr) >= 2:
-            spread = statistics.stdev(thr[:2]) / statistics.fmean(thr[:2])
-            ok_rule &= (len(thr) > 2) == (spread > 0.05) or len(thr) >= 4
+        floor = 3 if 0 < g["concurrency"].iloc[0] <= 2 else 2       # sampling.cell_policy floors
+        ok_rule &= len(thr) >= floor
+        if len(thr) >= floor:
+            spread = statistics.stdev(thr[:floor]) / statistics.fmean(thr[:floor])
+            ok_rule &= (len(thr) > floor) == (spread > 0.05) or len(thr) >= 4
     check(ok_rule, "adaptive repeats follow the CV rule on a noisy config")
     check((rd / "raw" / "retired").exists(), "failed repeats retired, not deleted")
     long = pd.read_csv(rd / "results_long.csv")
@@ -342,9 +385,134 @@ def e2e() -> None:
         shutil.rmtree(out)
 
 
+def unit_arch() -> None:
+    print("unit: architecture-dependent choices (sm_86 vs sm_120)")
+    from llmbench.checklist import _fusion
+    from llmbench.hardware import arch_choices, vllm_quant_label
+    from llmbench.torch_worker import pt_quant_name
+    a86, a120 = arch_choices(8.6), arch_choices(12.0)
+    check(not a86["fp8_compute"] and "Marlin" in a86["vllm_fp8_expected"] and "NOOP" in a86["fp8_nofuse"],
+          "sm_86: FP8 is weight-only (Marlin), fp8_nofuse NOOP")
+    check(a120["fp8_compute"] and a120["vllm_fp8_expected"] == "FP8 W8A8" and a120["fusion_probe"],
+          "sm_120: FP8 W8A8, fusion probe on")
+    check(pt_quant_name("fp8", 12.0) == "Float8DynamicActivationFloat8WeightConfig"
+          and pt_quant_name("fp8", 8.9) == "Float8DynamicActivationFloat8WeightConfig", "pt_optimized: torchao FP8 on sm_89+")
+    check(pt_quant_name("fp8", 8.6) == "Int8DynamicActivationInt8WeightConfig" and pt_quant_name("int4", 12.0)
+          == "Int4WeightOnlyConfig", "pt_optimized: int8 W8A8 below sm_89; int4 stays int4")
+    check(vllm_quant_label(dict(linear_kernel="MarlinFP8ScaledMMLinearKernel", cfg_quantization="fp8"))
+          == "FP8 weight-only (Marlin, W8A16)", "Marlin kernel labeled weight-only")
+    check(vllm_quant_label(dict(linear_kernel="CutlassFP8ScaledMMLinearKernel", cfg_quantization="fp8",
+                                cfg_kv_cache_dtype="fp8", attention_backend="FLASHINFER"))
+          == "FP8 W8A8 (Cutlass) + FP8 KV cache (FLASHINFER)", "Cutlass kernel labeled W8A8, FP8 KV with its backend")
+    ok, why = _fusion(dict(quant_path="FP8 weight-only (Marlin, W8A16)"), {})
+    check(ok is False and "nothing to fuse" in why, "fp8_nofuse evidence: weight-only path -> NOOP")
+    ok, _ = _fusion(dict(quant_path="FP8 W8A8 (Cutlass)", fusion_quant_matches=0),
+                    {"fp8_online": dict(fusion_quant_matches=108)})
+    check(ok is True, "fp8_nofuse evidence: W8A8 with matches only when fusion is on -> verified")
+    ok, _ = _fusion(dict(quant_path="FP8 W8A8 (Cutlass)", fusion_quant_matches=0),
+                    {"fp8_online": dict(fusion_quant_matches=0)})
+    check(ok is False, "fp8_nofuse evidence: W8A8 but no matches either way -> NOOP")
+    from llmbench.attribution import FLOOR_MIN
+    check(FLOOR_MIN["output_throughput"] >= 0.03, "throughput floor never below 3%")
+    from llmbench.quality import paired_acc_ci, sign_test_p
+    d, lo, hi = paired_acc_ci(40, 10, 1315)
+    check(d < 0 and hi < 0 and sign_test_p(40, 10) < 0.05, "paired CI and sign test flag a real drop")
+    d, lo, hi = paired_acc_ci(10, 5, 1315)
+    check(lo < 0 < hi and sign_test_p(10, 5) > 0.05, "...and not a noise-sized one")
+    from llmbench.quality import paired_ppl_ci
+    import random as _r
+    rng = _r.Random(1)
+    base = [(rng.uniform(50, 400), n) for n in (rng.randint(40, 400) for _ in range(300))]
+    cfg_ = [(s * (1.02 + rng.gauss(0, 0.01)) * (1.5 if n > 300 else 1.0), n) for s, n in base]
+    p, lo, hi = paired_ppl_ci(cfg_, base)
+    import math as _m
+    corpus = (_m.exp(sum(s for s, _ in cfg_) / sum(n for _, n in cfg_) - sum(s for s, _ in base) / sum(n for _, n in base)) - 1) * 100
+    check(lo <= p <= hi and abs(p - corpus) < 1e-6, "perplexity CI brackets the corpus perplexity ratio (token-weighted)")
+    check(a86["pt_quant_candidates"] == ["Int8DynamicActivationInt8WeightConfig", "Int8WeightOnlyConfig"]
+          and a120["pt_quant_candidates"][0] == "Float8DynamicActivationFloat8WeightConfig",
+          "pt quant candidates: arch first choice, int8 weight-only fallback")
+
+
+def e2e_sm120() -> None:
+    print("e2e: fake RTX 5070 Ti (sm_120): FP8 W8A8 labels, fusion probe, torchao FP8, backend twins, drift, capacity")
+    out = Path(tempfile.mkdtemp(prefix="llmbench_sm120_"))
+    env = dict(os.environ, PATH=f"{ROOT / 'tests' / 'fake_vllm'}{os.pathsep}{os.environ['PATH']}",
+               LLMBENCH_ROOT=str(ROOT), LLMBENCH_FAKE_TORCH="1", PYTHONPATH=str(ROOT),
+               LLMBENCH_FAKE_HW='{"name": "NVIDIA GeForce RTX 5070 Ti", "gib": 16, "n": 1, "cc": 12.0, "no_smi": true}',
+               LLMBENCH_QUALITY_N="12", LLMBENCH_FAKE_GSM="1")
+    env.pop("LLMBENCH_VLLM_VERSION", None)
+    cmd = [sys.executable, "-m", "llmbench", "check", "--out", str(out), "--port", "18098", "--settle-s", "0",
+           "--startup-timeout", "30", "--no-plots", "--drift-every", "3", "--capacity-runs", "--kv-pool-tokens", "120000", "--configs",
+           "vllm_default,fp8_online,fp8_nofuse,kv_fp8,attn_flashinfer,vllm_lad_fp8,vllm_optimized,"
+           "pt_eager,pt_compile,pt_optimized"]
+    r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+    log = r.stdout + r.stderr
+    (out / "sm120.log").write_text(log)
+    check(r.returncode == 0, f"check exits 0 (log: {out / 'sm120.log'})")
+    runs = [d for d in out.iterdir() if d.is_dir()]
+    if not runs:
+        return
+    rd = runs[0]
+    import pandas as pd
+    s = json.loads((rd / "summary.json").read_text())
+    f = s["server_facts"]
+    ar = s.get("arch") or {}
+    check(ar.get("compute_capability") == 12.0 and ar.get("fp8_compute") and
+          ar.get("pt_quant") == "Float8DynamicActivationFloat8WeightConfig", "summary.json records the sm_120 choices")
+    check("W8A8" in str(f.get("fp8_online", {}).get("quant_path")) and "W8A8" in str(f.get("vllm_optimized", {}).get("quant_path")),
+          f"FP8 labeled W8A8 (got {f.get('fp8_online', {}).get('quant_path')})")
+    check(f.get("fp8_online", {}).get("fusion_quant_matches", 0) > 0 and f.get("fp8_nofuse", {}).get("fusion_quant_matches") == 0,
+          "fp8_nofuse probe ran: matches with the passes, none without")
+    an = json.loads((rd / "analysis.json").read_text())
+    check((an.get("evidence") or {}).get("fp8_nofuse", [None])[0] is True
+          and "fp8_nofuse" not in an["pairs"]["noop_configs"], "fp8_nofuse is verified, not NOOP, on sm_120")
+    check(f.get("pt_optimized", {}).get("quant_config") == "Float8DynamicActivationFloat8WeightConfig",
+          "pt_optimized selects torchao FP8")
+    check(bool(an.get("pt_optimized_rule")), "pt_optimized c>=2 rule evaluated")
+    from llmbench.vllm_runner import backend_of
+    tw = {(t["off"], t["on"]): t for t in s.get("backend_twins", [])}
+    check(backend_of(f.get("kv_fp8")) == "FLASHINFER"
+          and tw.get(("vllm_default", "kv_fp8"), {}).get("twin") == "attn_flashinfer",
+          "kv_fp8 switches to FLASHINFER and pairs with attn_flashinfer")
+    check(tw.get(("vllm_lad_fp8", "vllm_optimized"), {}).get("twin") == "vllm_lad_fp8@flashinfer"
+          and f.get("vllm_lad_fp8@flashinfer", {}).get("status") == "ok"
+          and backend_of(f.get("vllm_lad_fp8@flashinfer")) == "FLASHINFER",
+          "ladder step FP8 weights -> FP8 KV gets a measured same-backend twin")
+    opt = pd.read_csv(rd / "optimizations.csv")
+    comps = set(opt["comparison"])
+    check({"vllm_lad_fp8 -> vllm_lad_fp8@flashinfer", "vllm_lad_fp8@flashinfer -> vllm_optimized",
+           "attn_flashinfer -> kv_fp8"} <= comps, "backend-switching comparisons split into +backend and +knob")
+    sw = opt[opt["comparison"] == "vllm_default -> kv_fp8"]
+    check(len(sw) and not sw["attributable"].any(), "the cross-backend comparison itself is not attributed")
+    lad = pd.read_csv(rd / "ladder.csv")
+    check("vllm_lad_fp8@flashinfer" in set(lad["config"]), "ladder carries the backend step")
+    q = pd.read_csv(rd / "quality.csv")
+    kq = q[q["config"] == "kv_fp8"]
+    check(len(kq) and kq["same_backend_base"].iloc[0] == "attn_flashinfer" and kq["flag_vs"].iloc[0] == "attn_flashinfer",
+          "kv_fp8 quality gated against bf16 on the same backend")
+    check(kq["sb_ppl_source"].astype(str).str.contains("chunked").any(), "FP8-KV perplexity from chunked prefill")
+    check(len(s.get("drift") or []) >= 2 and all(p.get("n") for p in s["drift"]), "drift probes ran")
+    check(bool(s.get("capacity_runs", {}).get("vllm_default")) and (rd / "capacity.csv").exists(),
+          "capacity runs at the natural pool, reported apart")
+    res = pd.read_csv(rd / "results.csv")
+    check(not res["config"].astype(str).str.contains("drift|capacity").any()
+          and len(res[res["config"] == "vllm_default"]) == len(set(res[res["config"] == "vllm_default"]["workload"])),
+          "drift and capacity rows never enter results.csv")
+    gate = (rd / "gate.md").read_text() if (rd / "gate.md").exists() else ""
+    check("| PASS | vLLM FP8 labeled by the path taken" in gate and "| PASS | fp8_nofuse probe ran" in gate
+          and "| PASS | every backend-switching comparison" in gate and "| PASS | drift re-measure exercised" in gate,
+          "handoff gate prints PASS lines for the sm_120 items")
+    rep_ = (rd / "report.md").read_text()
+    check("Architecture-dependent choices" in rep_ and "compute capability **12.0**" in rep_, "report header has the arch")
+    if not FAILS:
+        shutil.rmtree(out)
+
+
 if __name__ == "__main__":
     unit()
+    unit_arch()
     if sys.argv[1:] != ["unit"]:
+        e2e_sm120()
         e2e()
     print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED: ' + '; '.join(FAILS)}")
     sys.exit(1 if FAILS else 0)

@@ -57,7 +57,21 @@ Three mechanisms keep runs accurate without running forever:
 * **Adaptive repeats.** Every (config, workload) pair gets `--min-repeats` runs. More are added
   only while the coefficient of variation of output throughput is above `--target-cv` (default 5%),
   up to `--max-repeats`. Quiet measurements stop at the minimum; noisy ones get the samples they
-  need. Reported values are the median of the good repeats.
+  need. Reported values are the median of the good repeats. Whatever the preset asks, every cell
+  gets at least 2 repeats, and 3 at concurrency ≤ 2 and for speculative configs (a single repeat
+  can't show its own spread).
+* **Sessions.** Every row carries `session_id` (one server start / worker run) and `retry_round`.
+  A cell is built from one round only, never a mix. A retry round re-measures the other side of
+  every comparison involving the retried config on the same workloads, and a comparison whose two
+  sides come from different rounds is not attributable.
+* **Same work for every config.** Each workload has one fixed prompt set (`--seed`, not varied
+  per repeat). The PyTorch worker sends the exact prompts `vllm bench` generates, and every row
+  records `prompt_hash` (checked in `integrity.csv`). Decoding is greedy everywhere
+  (`vllm bench --temperature 0`: recent vLLM no longer defaults to it). Every vLLM config and
+  PyTorch continuous batching run on one fixed KV pool (`--kv-pool-tokens`, default 90% of the
+  card's estimated pool, via `--num-gpu-blocks-override` / `num_blocks`). A config that can't
+  hold it runs at its own size and is reported as "capacity differs"; `gpu_mem_low` keeps its
+  own pool by design.
 * **Right-sized runs.** Each run sends `max(8, 4 × concurrency)` requests (four turnovers of the
   concurrency cap, so ramp-up and drain are a small part of the window). This is capped by a 131k
   output-token budget, but never below 2 × concurrency. Long-output, high-concurrency shapes stay
@@ -182,18 +196,25 @@ The cumulative ladders:
 | file | one row per | what to graph with it |
 |---|---|---|
 | `results_long.csv` | (config, workload, metric) | everything: filter by `engine`, `tier`, `categories`, `kind`, `concurrency`, `metric` |
-| `optimizations.csv` | (comparison, workload, metric) | speedup bars per category; `speedup_x` > 1 = helps; `significant` flags changes above measured noise |
-| `category_summary.csv` | comparison | one-glance chart: speedup at the focus workload + geomean over all |
+| `optimizations.csv` | (comparison, workload, metric) | speedup bars per category; `speedup_x` > 1 = helps; `effect` / `significant` compare it with the measured noise floor; `capacity_limited`, `verification` (NOOP / UNVERIFIED), `representative` and `attributable` say whether the row may be credited to the knob |
+| `category_summary.csv` | comparison | one-glance chart: speedup at the focus workload + geomean over all, from attributable cells only |
+| `analysis.json` | | the reference workload the analysis uses and why, configs with identical engine state, behavioral evidence per knob, measured noise floors, repeat distribution |
+| `integrity.csv` | workload | prompt sets identical across configs, Little's-law check (≤ C requests in flight), saved outputs, distinct-4-gram repetition (looping flagged on text workloads) |
+| `quality.csv` | config | quantized / speculative configs vs bf16 (`vllm_default`, `pt_sdpa`; and bf16 on the same attention backend when the knob switches it): greedy agreement at concurrency 1 (168 text prompts: exact match, first divergence), perplexity on GSM8K solutions (chunked prefill for FP8 KV), GSM8K accuracy (all 1,315, 4-shot) with paired 95% CI; flagged when worse at sign-test p < 0.05, or perplexity > +2% with its CI above zero. Baselines run twice (the floors) (`--no-quality` skips) |
+| `clocks.csv` | config × workload | SM / memory clock, temperature, power and slowdown reasons nvidia-smi sampled during the measured windows; `clock_drop` flags cells > 5% below the run's typical clock or with a thermal / hardware slowdown |
+| `drift.csv` | probe | vllm_default re-measured at the reference every `--drift-every` configs (default 8 in standard / full) and after the PyTorch half, vs its own earlier cell; drift beyond a noise floor widens it |
+| `capacity.csv` | config × workload | vllm_default / vllm_optimized at their own KV pool on the highest-concurrency workloads vs the run's fixed pool (`--capacity-runs`, default in standard / full); never used for attribution |
+| `gate.md` | item | check runs: one PASS / FAIL line per handoff item (arch labels, fp8_nofuse, pt_optimized rule, backend pairing, quality floors, noise floor, clocks, drift, integrity) |
 | `engine_matrix.csv` | (workload, metric) | the 2×2: PyTorch vs vLLM × not optimized vs optimized, with `pytorch_optimization_x`, `vllm_optimization_x`, `vllm_vs_pytorch_baseline_x`, `vllm_vs_pytorch_optimized_x`, `end_to_end_x` (×>1 = better, latencies included) |
 | `headline.csv` | (workload, anchor) | baselines vs optimized, `x_vs_pt_eager`, `x_vs_vllm_default` |
-| `ladder.csv` | (ladder, step, workload, metric) | waterfall: `step_x`, `cumulative_x`, `share_of_total_gain` |
+| `ladder.csv` | (ladder, step, workload, metric) | waterfall: `step_x` (empty when capacity-limited; `step_x_raw` keeps it), `cumulative_x`, `share_of_total_gain`, `is_focus` |
 | `kernel_breakdown.csv` | (config, kernel class) | where the GPU time goes (with `--profile`): attention / GEMM / norm / comms / …, plus `gpu_busy_pct` |
 | `anomalies.csv` | finding | what was flagged, retried, resolved or persisting |
 | `results.csv` / `results_all.csv` | (config, workload) median / every repeat | raw medians, `n_repeats`, `cv_output_throughput` |
-| `report.md` | | the same, as tables (section 1b is the 2×2 at c=1, c=8, the reference concurrency and the text workload) |
+| `report.md` | | the same, as tables (section 1b: bf16 vLLM default vs the best bf16 PyTorch config, then quantization gains, at c=1, c=8, the reference concurrency and the text workload) |
 | `plots/` | | static PNG + SVG images of the dashboard charts (below) |
 | `dashboard.html` | | interactive optimization-frontier view (below) |
-| `summary.json`, `raw/`, `server_logs/`, `profiles/` | | environment, engine facts, untouched bench JSON, logs, traces |
+| `summary.json`, `raw/`, `server_logs/`, `profiles/` | | environment, engine facts, bench JSON, logs, traces; `raw/outputs/` every request's generated text, `raw/quality/` the quality runs, `prompts/` each workload's prompt set |
 
 ### `dashboard.html`: the optimization frontier
 
@@ -218,8 +239,8 @@ tok/s per GPU vs interactivity (tok/s/user)**: one curve per stage, one point pe
   Where a curve ends, the note under the chart says why (out of memory or saturated).
 * **PyTorch vs vLLM table:** the 2×2 (baseline / optimized for each engine) at any shape and
   concurrency, with the gain from optimizing and the vLLM ÷ PyTorch ratio. "Optimized" is the
-  better of `pt_optimized` / `pt_serve_optimized` (and `vllm_optimized` / `vllm_optimized_spec`)
-  at that point; the configs that won are named under the table.
+  better of `pt_optimized` / `pt_serve_optimized` at that point (named under the table); on the
+  vLLM side it is always `vllm_optimized` (speculative decoding is judged on real text only).
 * **Download PNG / SVG** under each chart saves exactly what is on screen (current ladder, focus,
   axes, theme), with its title.
 
@@ -254,6 +275,72 @@ d = long[(long.metric == "output_throughput") & long.tier.isin(["baseline", "def
          & (long.kind.isin(["grid", "reference"]))]
 sns.lineplot(d, x="concurrency", y="value", hue="config", style="input_len")
 ```
+
+## Engine behaviors that shape the numbers (vLLM 0.32, transformers 5.19, torch 2.13)
+
+Found while validating the harness. Each is either handled by the harness or reported, not hidden:
+
+* **`vllm bench serve` no longer decodes greedily by default.** Without `--temperature` the server
+  samples with the model's generation_config (Qwen3: 0.6). The harness passes `--temperature 0`.
+  Runs before 2026-12-10 sampled on the bench path, and their spec-decoding acceptance rates are not
+  comparable with later runs.
+* **transformers' static KV cache remembers its longest length.** `generate()` sizes every new
+  static cache to at least the longest one the model ever had (`_previous_max_cache_length`). The
+  worker now clears it between workloads. Before that fix, every workload after the reference
+  attended over the reference's cache length: pt_static at in256/c8 measured 132 tok/s, 286 with
+  the fix.
+* **The static path pays for its full-length mask.** On CUDA, SDPA has no masked-GQA kernel (with
+  `enable_gqa` and a mask it falls back to the math kernel), so transformers expands K/V to every
+  query head over the whole cache each step. On an RTX 3090 (in256/out256), pt_static is 0.71–0.88× pt_sdpa,
+  pt_compile 0.88–1.17×. At in2048/c16 they are 0.46× / 0.52×.
+* **What "FP8" means depends on the card, and is decided at runtime from its compute capability**
+  (`hardware.arch_choices`, recorded in `summary.json` as `arch` and in the report header). Below
+  sm_89 there are no FP8 tensor cores. vLLM's FP8 then runs weight-only through Marlin (W8A16), and
+  the quant-fusion passes have no activation quant to fuse, so fp8_nofuse is NOOP. On sm_89+ vLLM
+  runs FP8 W8A8 and fp8_nofuse is probed: vLLM's own
+  pattern-match table after a fresh compile, read over the dev-mode `/collective_rpc` route. Each
+  server's label comes from the kernel vLLM logs ("Selected MarlinFP8ScaledMMLinearKernel ..."), not
+  from the expectation. pt_optimized takes the first torchao config from the card's candidate list
+  that runs a compiled, decode-shaped Linear at batch 1 and 4: `Float8DynamicActivationFloat8WeightConfig`
+  on sm_89+, and below that `Int8DynamicActivationInt8WeightConfig`, then `Int8WeightOnlyConfig`. On
+  the 3090, int8 W8A8 fails that probe. Under torch.compile it calls `torch._int_mm`, which needs
+  more than 16 rows on CUDA, so it can't serve decode at c≤16 (eager falls back to an fp32 matmul:
+  a 3 h quality pass). The worker then uses int8 weight-only and records why. Int8 weight-only
+  collapses above batch 1 (0.22× pt_compile at c4). Whichever quant a card uses stays pt_optimized at c>1 only if its check
+  run shows it beating pt_compile at every c≥2 point and passing the quality gate. Otherwise
+  pt_optimized runs at c=1 only, and pt_compile is the static-path anchor at c>1.
+* **transformers continuous batching captures CUDA graphs by default.** pt_cb already replays them,
+  so pt_cb_graphs (`use_cuda_graph=True`) changes nothing; the functional check marks it NOOP, with
+  replay counts as evidence. pt_serve_optimized's gain over pt_cb_compile can only come from async batching.
+* **A prefix-cache hit changes greedy outputs.** vllm_default run twice in one session agreed
+  exactly on 41% of 168 prompts. That held at concurrency 16 and at concurrency 1, so batching wasn't
+  the cause. On a 3090 at c=1, two passes match on 168/168 prompts when both start from an empty
+  prefix cache, and also when both read it. Only fresh vs cached disagree (69/168; the first
+  divergence is sometimes the very first token). A cache hit runs a different attention kernel
+  path. So the quality pass empties the prefix cache (`/reset_prefix_cache`, dev mode) before every
+  pass, and agreement runs at concurrency 1. Each baseline is run twice: its self-agreement and its
+  GSM8K flips between identical runs are the floor.
+* **Two compiles of the same config disagree.** vLLM's torch.compile lets Inductor pick reduction block
+  sizes (`R0_BLOCK`, `XBLOCK`) by timing, so separate compiles of one graph can pick different ones and
+  round differently in bf16. On the 3090, vllm_default against attn_flash_attn (FLASH_ATTN pinned, else
+  the same config) matched on 64/168 prompts (38%), and vllm_default against itself compiled in another
+  run on 57/168. A second pass on the same server matches 168/168. Two artifacts' `.best_config` files
+  differed in 1-3 of 9 tuned kernels. So exact agreement between two vLLM configs is read against this
+  cross-compile floor (quality.csv `xcompile_floor_exact`, gate INFO line). GSM8K and perplexity, with
+  their paired CIs, are the quality gate.
+* **FP8 KV switches the attention backend.** On sm_86, FP8 KV forces FLASHINFER where bf16 uses
+  FLASH_ATTN, and kv_fp8 measured the same as attn_flashinfer (287.8 tok/s at the reference). The
+  runner detects every comparison whose two sides resolved to different backends and also measures
+  the base pinned to the new backend, reusing an `attn_*` config when it is exactly that. Speed and
+  quality are attributed through that same-backend pair; ladder steps are split into "+ backend"
+  and "+ knob".
+* **Unchunked prompt logprobs don't measure the KV cache.** On FlashInfer, FP8 KV moved unchunked
+  perplexity by −0.79% (paired 95% CI −1.2..−0.4%, 200 GSM8K solutions, RTX 3090). That is a
+  different prefill kernel, not the cache. With 32-token prefill chunks, every token past the first
+  chunk reads K/V back from the cache. There the difference to bf16 on the same backend is
+  −0.09% (CI −0.54..+0.36%), and prompt logprobs still cover every token. vLLM never reads the
+  prefix cache for prompt-logprob requests. So FP8-KV perplexity is measured chunked, against bf16
+  on the same backend at the same chunking.
 
 ## Commands
 
@@ -354,7 +441,10 @@ llmbench/
   report.py             report.md and plots
   dashboard.py          dashboard.html (interactive frontier view)
   figures.py            plots/*.png|svg (static versions of the dashboard charts)
-  checklist.py          PASS/WARN/FAIL/NOOP/SKIP functional check
+  checklist.py          PASS/WARN/FAIL/NOOP/SKIP functional check, behavioral evidence probes
+  attribution.py        NOOP / UNVERIFIED pairs, reference choice, noise floors, capacity limits
+  prompts.py            fixed prompt sets + hashes, saved outputs, repetition metric
+  quality.py            greedy agreement, perplexity, GSM8K for quantized / speculative configs
   hardware.py models.py util.py
 tests/
   fake_vllm/vllm        stand-in vLLM CLI (server + bench) for testing without a GPU

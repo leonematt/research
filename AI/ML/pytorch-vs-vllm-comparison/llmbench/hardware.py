@@ -525,3 +525,123 @@ def default_gpu_mem(hw: Hardware) -> tuple[float, Optional[str]]:
                          f"processes; leaving {DISCRETE_HEADROOM_MIB / 1024:.1f} GiB more for vLLM's "
                          f"CUDA context and desktop drift -> gpu_mem {gpu_mem}")
     return gpu_mem, None
+
+
+# ----------------------------------------------------------------------------
+# architecture-dependent choices (decided from the compute capability at runtime)
+# ----------------------------------------------------------------------------
+
+FP8_COMPUTE_CC = 8.9      # Ada (sm_89), Hopper (sm_90), Blackwell (sm_100 / sm_120): FP8 tensor cores
+
+
+def arch_choices(cc: float) -> dict:
+    """What this card's compute capability implies for the configs whose implementation depends
+    on it. Expectations only: what each engine actually did is read back from its logs/facts
+    (vLLM's selected linear kernel, the torch worker's applied torchao config) and recorded too."""
+    fp8 = float(cc or 0) >= FP8_COMPUTE_CC
+    return dict(
+        compute_capability=float(cc or 0), fp8_compute=fp8,
+        vllm_fp8_expected="FP8 W8A8" if fp8 else "FP8 weight-only (Marlin, W8A16)",
+        fp8_nofuse=("probe: quant-fusion pass matches with vs without the passes (fresh compile)" if fp8 else
+                    "NOOP: no FP8 compute below sm_89, so there is no activation quant for the fusion passes to fuse"),
+        fusion_probe=fp8,
+        pt_quant="Float8DynamicActivationFloat8WeightConfig" if fp8 else "Int8DynamicActivationInt8WeightConfig",
+        pt_quant_label="torchao FP8 W8A8 (dynamic activation)" if fp8 else "torchao int8 W8A8 (dynamic activation)",
+        # tried in order by the torch worker's compile probe (a decode-shaped Linear at M=1 and 4); the
+        # first that runs is used and recorded with why the others were skipped. int8 W8A8 goes
+        # through torch._int_mm, which needs M > 16 on CUDA, so it can't serve decode at c <= 16.
+        pt_quant_candidates=(["Float8DynamicActivationFloat8WeightConfig", "Int8WeightOnlyConfig"] if fp8 else
+                             ["Int8DynamicActivationInt8WeightConfig", "Int8WeightOnlyConfig"]),
+    )
+
+
+def vllm_quant_label(facts: dict) -> str:
+    """The quantization path a vLLM server actually took, from its log ('Selected <kernel> for
+    <method>'), e.g. 'FP8 weight-only (Marlin, W8A16)' on sm_86, 'FP8 W8A8 (Cutlass)' on sm_89+."""
+    kern, meth = str(facts.get("linear_kernel") or ""), str(facts.get("linear_method") or "")
+    q = str(facts.get("cfg_quantization") or "")
+    kv = str(facts.get("cfg_kv_cache_dtype") or "auto")
+    parts = []
+    if "fp8" in (q + meth).lower():
+        if not kern:
+            parts.append("FP8 (kernel not logged)")
+        elif "marlin" in kern.lower():
+            parts.append("FP8 weight-only (Marlin, W8A16)")
+        else:
+            parts.append(f"FP8 W8A8 ({re.sub(r'FP8ScaledMMLinearKernel|ScaledMMLinearKernel|LinearKernel', '', kern) or kern})")
+    elif q and q.lower() not in ("none", "nan"):
+        parts.append(f"{q}" + (f" ({kern})" if kern else ""))
+    if kv.startswith("fp8"):
+        parts.append(f"FP8 KV cache ({facts.get('attention_backend') or '?'})")
+    return " + ".join(parts)
+
+
+# nvidia-smi clock-event bits that mean the GPU slowed itself down (idle, app clocks, sync boost
+# and display are not slowdowns; SW power cap is how boost works at full load, so it is recorded
+# but only a clock drop flags a cell)
+_SLOWDOWN_BITS = {0x4: "sw_power_cap", 0x8: "hw_slowdown", 0x20: "sw_thermal", 0x40: "hw_thermal",
+                  0x80: "hw_power_brake"}
+
+
+class GpuSampler:
+    """Samples SM/memory clocks, temperature, power and clock-event reasons with nvidia-smi
+    during a measured window (context manager). Summary keys go on the row as gpu_*."""
+
+    FIELDS = "clocks.sm,clocks.mem,temperature.gpu,power.draw,clocks_event_reasons.active"
+
+    def __init__(self, smi_ids: Optional[list[str]], period_ms: int = 250):
+        self.ids = [i for i in (smi_ids or []) if i is not None]
+        self.period_ms = period_ms
+        self.proc = None
+        self.summary: dict = {}
+
+    def __enter__(self):
+        import subprocess
+        import tempfile
+        if not self.ids:
+            return self
+        self.out = tempfile.TemporaryFile(mode="w+")
+        try:
+            self.proc = subprocess.Popen(
+                ["nvidia-smi", "-i", ",".join(self.ids), f"--query-gpu={self.FIELDS}", "--format=csv,noheader,nounits",
+                 f"-lms", str(self.period_ms)], stdout=self.out, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError):
+            self.proc = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.proc is None:
+            return False
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            self.proc.kill()
+        self.proc = None
+        self.out.seek(0)
+        self.summary = summarize_gpu_samples(self.out.read())
+        self.out.close()
+        return False
+
+
+def summarize_gpu_samples(txt: str) -> dict:
+    sm, mem, temp, pw, reasons = [], [], [], [], 0
+    for line in txt.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 5:
+            continue
+        try:
+            sm.append(float(p[0]))
+            mem.append(float(p[1]))
+            temp.append(float(p[2]))
+            pw.append(float(p[3]))
+            reasons |= int(p[4], 16) if p[4].startswith("0x") else 0
+        except ValueError:
+            continue
+    if not sm:
+        return {}
+    s = sorted(sm)
+    return dict(gpu_samples=float(len(sm)), gpu_sm_clock_median_mhz=s[len(s) // 2], gpu_sm_clock_min_mhz=s[0],
+                gpu_mem_clock_median_mhz=sorted(mem)[len(mem) // 2], gpu_temp_max_c=max(temp),
+                gpu_power_mean_w=sum(pw) / len(pw),
+                gpu_slowdown_reasons=";".join(v for b, v in _SLOWDOWN_BITS.items() if reasons & b))

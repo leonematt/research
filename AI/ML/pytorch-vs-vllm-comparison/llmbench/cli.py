@@ -35,7 +35,7 @@ from .checklist import harness_fingerprint, write_checklist
 from .models import EPILOG, FAMILIES, family
 from .report import write_report
 from .results import aggregate, collect, write_all
-from .taxonomy import CATEGORY_LABEL, CATEGORY_ORDER
+from .taxonomy import CATEGORY_LABEL, CATEGORY_ORDER, all_comparisons
 from .util import exit_on_term, write_json
 from .workloads import GRIDS, Workload, build_workloads
 
@@ -43,8 +43,9 @@ PRESETS = {
     "check": dict(grid="check", min_repeats=1, max_repeats=1, retry_rounds=0, warmup_prompts=2, settle_s=5,
                   max_batches=1),
     "quick": dict(grid="quick", min_repeats=1, max_repeats=1, retry_rounds=1),
-    "standard": dict(grid="standard", min_repeats=2, max_repeats=4, retry_rounds=1),
-    "full": dict(grid="standard", min_repeats=2, max_repeats=5, retry_rounds=2, all_workloads=True),
+    "standard": dict(grid="standard", min_repeats=2, max_repeats=4, retry_rounds=1, drift_every=8, capacity_runs=True),
+    "full": dict(grid="standard", min_repeats=2, max_repeats=5, retry_rounds=2, all_workloads=True, drift_every=8,
+                 capacity_runs=True),
     "long": dict(grid="long", min_repeats=2, max_repeats=4, retry_rounds=1),
 }
 DEFAULT_SLO = "ttft:2000 tpot:100"
@@ -54,7 +55,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="llmbench", description=__doc__, epilog=EPILOG,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["list", "dry", "check", "run", "suite", "retry", "anomalies", "report",
-                                       "collect", "probe"])
+                                       "collect", "probe", "estimate"])
     p.add_argument("run_id_pos", nargs="?", help="run id for retry / anomalies / report")
     g = p.add_argument_group("what to run")
     g.add_argument("--preset", choices=list(PRESETS), help="grid + repeats + retries (default quick)")
@@ -122,6 +123,23 @@ def parse_args(argv=None) -> argparse.Namespace:
     g.add_argument("--extra-server-args", default="")
     g.add_argument("--extra-bench-args", default="")
     g.add_argument("--kv-tokens", type=int, default=0, help=argparse.SUPPRESS)
+    g.add_argument("--no-quality", dest="quality", action="store_false",
+                   help="skip the output-quality checks (greedy agreement, perplexity, GSM8K) of quantized "
+                        "and speculative configs")
+    g.add_argument("--calibrate", help="estimate: finished run (same GPU) whose measured times price the plan")
+    g.add_argument("--quality-from", help="estimate: run whose raw/quality/*.json times price the quality passes "
+                                          "(default: --calibrate)")
+    g.add_argument("--drift-every", type=int, default=None,
+                   help="re-measure vllm_default at the reference after every N vLLM configs and after the PyTorch "
+                        "half (drift; default 8 for standard/full, off otherwise; 0 = off)")
+    g.add_argument("--capacity-runs", dest="capacity_runs", action="store_true", default=None,
+                   help="also run vllm_default / vllm_optimized at their own KV pool on the high-concurrency "
+                        "workloads (capacity section; default on for standard/full)")
+    g.add_argument("--no-capacity-runs", dest="capacity_runs", action="store_false")
+    g.add_argument("--check-run", help="suite: use this check run (its configs and its pt_optimized decision)")
+    g.add_argument("--kv-pool-tokens", type=int, default=0,
+                   help="KV pool (tokens) every vLLM config and PyTorch CB runs with, so a knob can't "
+                        "change capacity (default: 90%% of the card's estimated pool; -1 = each config's own)")
     g.add_argument("--device", default="cuda", help=argparse.SUPPRESS)     # cpu: plumbing tests
     g.add_argument("--fresh-check", action="store_true", help="suite: always redo the check")
     g.add_argument("--reuse-check", action="store_true",
@@ -133,7 +151,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         if getattr(a, k, None) is None:
             setattr(a, k, v)
     defaults = dict(min_repeats=1, max_repeats=1, retry_rounds=0, warmup_prompts=8, settle_s=20, max_batches=4,
-                    all_workloads=False)
+                    all_workloads=False, drift_every=0, capacity_runs=False)
     for k, v in defaults.items():
         if getattr(a, k, None) is None:
             setattr(a, k, v)
@@ -158,6 +176,7 @@ def resolve(a: argparse.Namespace) -> H.Hardware:
     a.max_model_len = a.max_model_len or auto["max_model_len"]
     a.autosize_why = ([why_mem] if why_mem else []) + auto["why"]
     a.dtype = a.dtype or ("float16" if 0 < hw.min_cc < 8.0 else "bfloat16")
+    a.arch = H.arch_choices(hw.min_cc)
     fam = family(a.model)
     a.mm_off = a.mm_off or (fam["mm_off"] if fam else "none")
     if a.drop_caches is None:
@@ -172,6 +191,10 @@ def apply_summary(a: argparse.Namespace, s: dict) -> None:
             setattr(a, k, s[k])
     a.autosize_why = s.get("autosize_why", [])
     a.hw = H.detect_hardware()
+    # re-derived from the recorded compute capability, so a resumed run gets the current harness's choices
+    a.arch = H.arch_choices((s.get("arch") or {}).get("compute_capability") or a.hw.min_cc)
+    if s.get("pt_optimized_rule") and not getattr(a, "pt_optimized_rule", None):
+        a.pt_optimized_rule = s["pt_optimized_rule"]
     if a.drop_caches is None:
         a.drop_caches = a.hw.unified
 
@@ -186,6 +209,16 @@ def print_setup(a: argparse.Namespace, hw: H.Hardware) -> None:
           f"grid={a.grid} repeats={a.min_repeats}..{a.max_repeats} (CV {a.target_cv:.0%}) retries={a.retry_rounds}")
     if 0 < hw.min_cc < 8.0:
         print(f"[warn] sm_{str(hw.min_cc).replace('.', '')} is below sm_80: no BF16/FP8; numbers may not be representative.")
+    ar = getattr(a, "arch", None) or H.arch_choices(hw.min_cc)
+    print(f"[arch] sm_{str(ar['compute_capability']).replace('.', '')}: vLLM FP8 = {ar['vllm_fp8_expected']}; "
+          f"pt_optimized quant = first of {' / '.join(ar.get('pt_quant_candidates') or [ar['pt_quant']])} that runs compiled decode shapes; fp8_nofuse: {ar['fp8_nofuse']}")
+    if getattr(a, "card", None) is not None or a.kv_pool_tokens:
+        n = kv_pool_tokens(a)
+        print(f"[kv]   fixed KV pool: {f'{n:,} tokens' if n else 'none'} ({kv_pool_why(a)})")
+    if getattr(a, "pt_optimized_rule", None):
+        r = a.pt_optimized_rule
+        print(f"[pt]   pt_optimized from this card's check ({r.get('source', '?')}): "
+              + ("kept" if r.get("keep") else "restricted to c=1") + f" ({r.get('why')})")
 
 
 def build_plan(a: argparse.Namespace, exclude: Optional[set[str]] = None, quiet: bool = False):
@@ -228,6 +261,28 @@ def build_plan(a: argparse.Namespace, exclude: Optional[set[str]] = None, quiet:
     return vsel, psel, ladders, wls, skipped
 
 
+KV_POOL_FRACTION = 0.9      # of the estimated pool: configs with a little more overhead still reach it
+KV_POOL_QUANTUM = 256       # multiple of every vLLM block size and of PyTorch CB's page size
+
+
+def kv_pool_tokens(a: argparse.Namespace) -> int:
+    if a.kv_pool_tokens:
+        return max(0, a.kv_pool_tokens)
+    est = getattr(getattr(a, "card", None), "kv_tokens_est", None)
+    return int(est * KV_POOL_FRACTION) // KV_POOL_QUANTUM * KV_POOL_QUANTUM if est else 0
+
+
+def kv_pool_why(a: argparse.Namespace) -> str:
+    if a.kv_pool_tokens:
+        return "set with --kv-pool-tokens" if a.kv_pool_tokens > 0 else "off (--kv-pool-tokens -1)"
+    est = getattr(getattr(a, "card", None), "kv_tokens_est", None)
+    if not est:
+        return "no estimate for this card: each config keeps its own pool"
+    return (f"{KV_POOL_FRACTION:.0%} of this card's estimated pool ({int(est):,} tokens at gpu_memory_utilization "
+            f"{a.gpu_mem}), rounded down to {KV_POOL_QUANTUM} so every config, FP8 and draft-model ones included, "
+            "can usually hold it")
+
+
 def new_summary(a: argparse.Namespace, run_id: str, wls: list[Workload], ladders: dict) -> dict:
     ref = GRIDS[a.grid]["reference"]
     return dict(run_id=run_id, model=a.model, family=None, tp=a.tp, dtype=a.dtype, weights_gib=a.weights_gib,
@@ -237,6 +292,11 @@ def new_summary(a: argparse.Namespace, run_id: str, wls: list[Workload], ladders
                 configs=[], workloads=[w.to_dict() for w in wls], server_facts={}, skipped={}, ladders=ladders,
                 rate_base_rps=a.rate_base, harness=harness_fingerprint(),
                 card=dict(vars(a.card)) if getattr(a, "card", None) else None,
+                kv_pool_tokens=kv_pool_tokens(a), kv_pool_why=kv_pool_why(a),
+                arch=getattr(a, "arch", None) or H.arch_choices(a.hw.min_cc),
+                bench_temperature=0.0,
+                pt_optimized_rule=getattr(a, "pt_optimized_rule", None),
+                drift_every=getattr(a, "drift_every", 0), capacity_runs_on=bool(getattr(a, "capacity_runs", False)),
                 dropped_workloads=getattr(a, "dropped_workloads", []),
                 environment=H.environment(a.hw) if not a.dry_run and a.device == "cuda" else dict(hardware=a.hw.to_dict()))
 
@@ -341,6 +401,7 @@ def execute(a: argparse.Namespace, exclude: Optional[set[str]] = None, tag: Opti
     if existing:
         summary = json.loads((_run_dir(a) / "summary.json").read_text())
         apply_summary(a, summary)
+        summary["arch"] = a.arch
         a.resume = True
         summary.update(min_repeats=a.min_repeats, max_repeats=a.max_repeats, target_cv=a.target_cv,
                        harness=harness_fingerprint())
@@ -390,9 +451,28 @@ def execute(a: argparse.Namespace, exclude: Optional[set[str]] = None, tag: Opti
     if psel:
         from .torch_runner import run_pytorch
         run_pytorch(a, run_dir, psel, wls, summary, save_summary)
+        base = next((c for c in vsel if c.name == "vllm_default"), None)
+        if getattr(a, "drift_every", 0) and base is not None:
+            from .vllm_runner import PromptCache, drift_probe
+            ref_wl = next(w for w in wls if w.kind == "reference")
+            drift_probe(a, run_dir, base, ref_wl, summary, save_summary, PromptCache(a.model, run_dir / "prompts"),
+                        after="the PyTorch half")
     aggregate(run_dir)
     finish(a, run_dir, summary, vsel, psel, wls, save_summary, t_start)
     return run_dir
+
+
+def last_round(run_dir: Path) -> int:
+    """Highest session round in raw/ (0 = sweep only)."""
+    best = 0
+    for f in (run_dir / "raw").glob("*.row.json"):
+        try:
+            r = json.loads(f.read_text())
+        except Exception:  # noqa: BLE001
+            continue
+        rr = r.get("retry_round")
+        best = max(best, int(rr) if isinstance(rr, (int, float)) and rr == rr else int(bool(r.get("retry"))))
+    return best
 
 
 def finish(a, run_dir: Path, summary: dict, vsel, psel, wls, save_summary, t_start: float) -> None:
@@ -405,7 +485,14 @@ def finish(a, run_dir: Path, summary: dict, vsel, psel, wls, save_summary, t_sta
         aggregate(run_dir)
         found = anomalies.detect(run_dir, a.noisy_cv, a.dip, a.retry_preempted)
         anomalies.print_findings(found, f"round {rnd}")
-        plan = anomalies.plan_retries(found, a.max_retry_pairs)
+        names = [c["name"] for c in summary.get("configs", [])]
+        comps = all_comparisons(names, int(summary.get("tp") or 1))
+
+        def paired_bases(cfg: str) -> set[str]:
+            return {c.off if c.on == cfg else c.on for c in comps if cfg in (c.off, c.on)}
+
+        plan = anomalies.plan_retries(found, a.max_retry_pairs, paired_bases)
+        a.retry_round = last_round(run_dir) + 1      # unique across `retry` invocations too
         rounds.append(dict(round=rnd, findings=found, after=None))
         if not plan:
             break
@@ -454,6 +541,8 @@ def cmd_check(a: argparse.Namespace) -> Path:
     a.retry_rounds = 0
     run_dir = execute(a, tag="check")
     write_checklist(run_dir)
+    from .checklist import handoff_gate
+    handoff_gate(run_dir)
     return run_dir
 
 
@@ -461,7 +550,12 @@ def cmd_suite(a: argparse.Namespace) -> None:
     out = Path(a.out)
     chk = latest_check(out)
     fresh = None
-    if chk and not a.fresh_check:
+    if a.check_run:
+        fresh = out / a.check_run
+        if not (fresh / "check_passed.json").exists():
+            raise SystemExit(f"suite: {fresh} is not a finished check run (no check_passed.json)")
+        print(f"=== suite 1/2: using the check {fresh} (--check-run)")
+    if chk and not a.fresh_check and fresh is None:
         cp = json.loads((chk / "check_passed.json").read_text())
         age_h = (time.time() - (chk / "check_passed.json").stat().st_mtime) / 3600
         if cp.get("harness") == harness_fingerprint() and age_h < 6 and "vllm_default" in cp.get("vllm", []):
@@ -477,6 +571,10 @@ def cmd_suite(a: argparse.Namespace) -> None:
         fresh = cmd_check(ca)
     cp = json.loads((fresh / "check_passed.json").read_text())
     s = json.loads((fresh / "summary.json").read_text())
+    an_chk = json.loads((fresh / "analysis.json").read_text()) if (fresh / "analysis.json").exists() else {}
+    if an_chk.get("pt_optimized_rule"):
+        # this card's own check decides whether its torchao quant stays pt_optimized at c>1
+        a.pt_optimized_rule = dict(an_chk["pt_optimized_rule"], source=fresh.name)
     if "vllm" in a.engines and "vllm_default" not in cp.get("vllm", []):
         raise SystemExit(f"suite: vllm_default failed the check, so every vLLM delta would be meaningless; "
                          f"see {fresh / 'check.md'}")
@@ -562,6 +660,132 @@ def cmd_report(a: argparse.Namespace) -> None:
     write_report(run_dir, a.plots)
 
 
+QUALITY_S = {"vllm": 600.0, "pytorch": 2400.0}   # fallback per-config quality pass when no run has timings
+CHUNKED_PPL_S = 120.0                               # chunked-prefill perplexity pass (3090: 16 s per 200 texts)
+
+
+def cmd_estimate(a: argparse.Namespace) -> None:
+    """Runtime of a preset, priced from a finished run on the same GPU: each (config, workload)
+    cell costs its measured seconds per repeat (bench wall time) times the repeat floor
+    (sampling.cell_policy), plus each config's measured startup (cold + warm restart), plus the
+    quality pass. Sweep points the calibration run skipped (OOM / saturated) cost nothing."""
+    import statistics
+
+    from . import sampling
+    from .util import read_row
+
+    if not a.calibrate:
+        raise SystemExit("estimate needs --calibrate <run_id> (a finished run on the target GPU)")
+    src = Path(a.out) / a.calibrate
+    summary = json.loads((src / "summary.json").read_text())
+    cfgs = [C.Config.from_dict(c) for c in summary["configs"]]
+    wls = [Workload.from_dict(w) for w in summary["workloads"]]
+    ref = tuple(summary["reference"])
+    grid_names = {w.name for w in build_workloads(a.grid, int(summary.get("max_model_len") or 16384), quiet=True)} if a.grid else None
+    # the same config / workload filters a run would apply
+    cfgs = C.filter_configs(cfgs, a.configs, a.categories, a.tiers, a.skip)
+    if a.workloads:
+        keep = set(a.workloads.split(",")) | {"reference"}
+        grid_names = (grid_names or {w.name for w in wls}) & keep
+        wls = [w for w in wls if w.name in keep]
+    secs: dict = {}
+    skipped: set = set()
+    for f in (src / "raw").glob("*.row.json"):
+        r = read_row(f)
+        if r is None:
+            continue
+        k = (r.get("config"), r.get("workload"))
+        if r.get("skipped"):
+            skipped.add(k)
+        elif not r.get("bench_rc") and r.get("bench_wall_s"):
+            secs.setdefault(k, []).append(float(r["bench_wall_s"]))
+    by_wl: dict = {}
+    for (c, w), v in secs.items():
+        by_wl.setdefault(w, []).append(statistics.median(v))
+    policy = sampling.Policy(a.min_repeats, a.max_repeats, a.target_cv)
+    facts = summary.get("server_facts", {})
+    an = json.loads((src / "analysis.json").read_text()) if (src / "analysis.json").exists() else {}
+    noop = set((an.get("pairs") or {}).get("noop_configs", {})) | set((an.get("pairs") or {}).get("no_evidence", {}))
+    qsrc = Path(a.out) / (a.quality_from or a.calibrate)
+    qt = {}
+    for p in sorted((qsrc / "raw" / "quality").glob("*.json")):
+        try:
+            d = json.loads(p.read_text())
+        except Exception:  # noqa: BLE001
+            continue
+        qt[p.stem] = float(d.get("elapsed_s") or 0)
+    q_med = {e: statistics.median([v for k, v in qt.items() if k.startswith("pt_") == (e == "pytorch")] or [QUALITY_S[e]])
+             for e in ("vllm", "pytorch")}
+    rows, unpriced, cost = [], 0, {}
+    for c in cfgs:
+        f = facts.get(c.name) or {}
+        if f.get("status") not in (None, "ok"):
+            continue
+        sel = [w for w in C.select_workloads(c, wls, ref, a.all_workloads)
+               if (grid_names is None or w.name in grid_names or w.kind not in ("grid",))]
+        t = n = 0.0
+        for w in sel:
+            k = (c.name, w.name)
+            if k in skipped and k not in secs:
+                continue
+            per = statistics.median(secs[k]) if k in secs else (statistics.median(by_wl[w.name]) if w.name in by_wl else None)
+            if per is None:
+                unpriced += 1
+                continue
+            reps = sampling.cell_policy(policy, c, w).min_repeats
+            t, n = t + per * reps, n + reps
+        start = float(f.get("startup_s") or f.get("weights_load_s") or 90) + float((f.get("cold_start") or {}).get("startup_s") or 0)
+        wants_q = getattr(a, "quality", True) and (
+            c.name in ("vllm_default", "pt_sdpa") or c.name in an.get("quantized", [])
+            or c.name in an.get("spec", []) or c.name.startswith("attn_"))
+        q = (qt.get(c.name) or q_med["pytorch" if c.engine == "pytorch" else "vllm"]) if wants_q else 0
+        if wants_q and c.engine == "vllm" and (c.name.startswith("attn_") or "kv_fp8" in c.name
+                                              or c.name == "vllm_optimized"):
+            q += start + CHUNKED_PPL_S                    # the chunked-prefill perplexity restart
+        rows.append((c.name, c.engine, t, start + q, int(n), c.name in noop))
+        cost[c.name] = dict(start=start, sel=sel)
+    # side runs: drift probes, capacity runs, the ladder's backend twin
+    extra = {}
+    vd = cost.get("vllm_default")
+    ref_wl = next((w for w in wls if w.kind == "reference"), None)
+    if vd and ref_wl is not None and ("vllm_default", ref_wl.name) in secs:
+        ref_s = statistics.median(secs[("vllm_default", ref_wl.name)])
+        n_v = sum(1 for r in rows if r[1] == "vllm")
+        if a.drift_every:
+            extra["drift probes"] = (n_v // a.drift_every + 2) * (vd["start"] + sampling.MIN_REPEATS * ref_s)
+        if a.capacity_runs:
+            cap = 0.0
+            for name in ("vllm_default", "vllm_optimized"):
+                if name in cost:
+                    from .vllm_runner import capacity_workloads
+                    cw = capacity_workloads(cost[name]["sel"])
+                    cap += cost[name]["start"] + sum(sampling.MIN_REPEATS * statistics.median(secs[(name, w.name)])
+                                                     for w in cw if (name, w.name) in secs)
+            extra["capacity runs"] = cap
+    lad = next((r for r in rows if r[0] == "vllm_lad_fp8"), None)
+    if lad:
+        extra["backend twin (vllm_lad_fp8 on the FP8-KV backend)"] = lad[2] + lad[3] + q_med["vllm"]
+    tot = sum(r[2] + r[3] for r in rows) + sum(extra.values())
+    tot_noop = sum(r[2] + r[3] for r in rows if r[5])
+    print(f"\n[estimate] preset {a.preset or '-'} (grid {a.grid}, repeats >= {max(policy.min_repeats, sampling.MIN_REPEATS)}"
+          f", >= {sampling.MIN_REPEATS_NOISY} at c<=2 / spec), priced from {src.name}")
+    print(f"  {'config':<26} {'engine':<8} {'runs':>5} {'measure':>8} {'startup+quality':>16}")
+    for r in sorted(rows, key=lambda r: -(r[2] + r[3]))[:15]:
+        print(f"  {r[0]:<26} {r[1]:<8} {r[4]:>5} {r[2] / 60:7.0f}m {r[3] / 60:15.1f}m" + ("  (NOOP here)" if r[5] else ""))
+    print(f"  ... {len(rows)} configs, {sum(r[4] for r in rows)} measured runs")
+    for k, v in extra.items():
+        print(f"  + {k}: {v / 60:.0f}m")
+    print(f"  quality passes priced from {qsrc.name}: vLLM ~{q_med['vllm'] / 60:.0f}m, PyTorch ~{q_med['pytorch'] / 60:.0f}m "
+          "per config (median)")
+    print(f"  total ~{tot / 3600:.1f} h at the repeat floors; adaptive extra repeats and the retry round add "
+          f"roughly 10-25% -> ~{tot * 1.1 / 3600:.1f}-{tot * 1.25 / 3600:.1f} h")
+    if tot_noop:
+        print(f"  configs that were NOOP in this calibration run account for {tot_noop / 3600:.1f} h "
+              "(`suite` drops what its own check marks NOOP)")
+    if unpriced:
+        print(f"  {unpriced} cells had no measured time and are not included")
+
+
 def main(argv=None) -> None:
     exit_on_term()
     a = parse_args(argv)
@@ -584,6 +808,8 @@ def main(argv=None) -> None:
         cmd_retry(a, detect_only=True)
     elif a.command == "report":
         cmd_report(a)
+    elif a.command == "estimate":
+        cmd_estimate(a)
     elif a.command == "collect":
         files = collect(Path(a.out))
         print("\n".join(f"[collect] {f}" for f in files) or "[collect] nothing to merge")

@@ -437,7 +437,7 @@ def pytorch_catalog() -> tuple[list[Config], dict]:
         P("pt_compile", "ladder", ["cuda_graphs"], "+ CUDA graphs (torch.compile mode=reduce-overhead)",
           focus=LADDER_FOCUS, **{**gen, "cache": "static", "compile": "reduce-overhead"}, verify=compiled),
         P("pt_optimized", "optimized", ["quantization"],
-          "fully optimized static path: SDPA + static KV + compile + CUDA graphs + torchao FP8",
+          "fully optimized static path: SDPA + static KV + compile + CUDA graphs + torchao quant (per card: FP8 W8A8 on sm_89+, else the first int8 config that runs; see summary arch)",
           **{**gen, "cache": "static", "compile": "reduce-overhead", "quant": "fp8"},
           verify=compiled + [["quant", "set", "", "torchao quantization applied"]]),
         P("pt_quant_int4", "component", ["quantization"], "torchao int4 weight-only (compile + CUDA graphs)",

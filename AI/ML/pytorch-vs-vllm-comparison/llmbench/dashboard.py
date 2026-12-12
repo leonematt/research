@@ -253,8 +253,8 @@ th.grp { text-align: center; border-bottom: 0; }
 
 <div class="card" id="mxCard">
   <p class="chart-title">PyTorch vs vLLM: not optimized vs optimized</p>
-  <p class="chart-sub">Baseline = <code>pt_eager</code> / <code>vllm_minimal</code>. Optimized = the better of each engine's
-    optimized configs at that point. Gains are ×&gt;1 = better (for latencies, how many times lower).</p>
+  <p class="chart-sub">Baseline = <code>pt_eager</code> / <code>vllm_minimal</code>. Optimized = the better of <code>pt_optimized</code> /
+    <code>pt_serve_optimized</code> at that point, and always <code>vllm_optimized</code> (no speculation). Gains are ×&gt;1 = better (for latencies, how many times lower).</p>
   <div class="controls" style="margin-bottom:8px">
     <label class="ctl"><span>Shape</span><select id="mxShape"></select></label>
     <label class="ctl"><span>Concurrency</span><select id="mxConc"></select></label>

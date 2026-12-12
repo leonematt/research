@@ -101,9 +101,11 @@ def run_pytorch(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: l
     hw = a.hw
     ref_t = tuple(summary["reference"])
     kv = (summary.get("server_facts", {}).get("vllm_default") or {}).get("kv_cache_tokens")
-    kv_tokens = a.kv_tokens or (int(kv) if kv else 0)
+    kv_tokens = a.kv_tokens or int(summary.get("kv_pool_tokens") or 0) or (int(kv) if kv else 0)
     if kv_tokens and targets is None:
-        print(f"[pytorch] continuous-batching KV capacity matched to vLLM default: {kv_tokens:,} tokens")
+        print(f"[pytorch] continuous-batching KV pool: {kv_tokens:,} tokens"
+              + (" (the run's fixed pool, same as every vLLM config)" if summary.get("kv_pool_tokens") else
+                 " (matched to the vLLM default)"))
     draft = (derived(a.model, "draft") or {}).get("model", "")
     plan = []
     for c in cfgs:
@@ -113,16 +115,21 @@ def run_pytorch(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: l
         else:
             cw = select_workloads(c, wls, ref_t, a.all_workloads)
         cw = [w for w in cw if not (c.pt.get("assisted") and w.concurrency != 1)]
+        rule = summary.get("pt_optimized_rule") or {}
+        if c.name == "pt_optimized" and rule.get("restrict_c1") and targets is None:
+            # this card's check run: the quant lost to pt_compile at c>=2 or failed the quality gate
+            cw = [w for w in cw if w.concurrency == 1]
+            print(f"[pytorch] pt_optimized restricted to c=1 on this card ({rule.get('why')}); "
+                  "pt_compile is the static-path optimized anchor at c>1")
         if cw:
             plan.append((c, cw))
-    eta = sampling.ETA(sum(len(w) for _, w in plan) * (a.min_repeats if targets is None else 1) + len(plan))
-    print(f"\n[pytorch] {'retry' if targets is not None else 'sweep'}: {len(plan)} configs -> {run_dir}\n")
     policy = sampling.Policy(a.min_repeats, a.max_repeats, a.target_cv)
+    eta = sampling.ETA(sum(sampling.cell_policy(policy, c, w).min_repeats for c, cw in plan for w in cw) + len(plan))
+    print(f"\n[pytorch] {'retry' if targets is not None else 'sweep'}: {len(plan)} configs -> {run_dir}\n")
 
     def config_done(c: Config, cwls: list[Workload]) -> bool:
-        """Enough good repeats everywhere (quiet downshift included). An OOM row doesn't count, so
-        a resumed run retries OOMs once (they may have come from a since-fixed memory leak)."""
-        cvs: list[float] = []
+        """Enough good repeats everywhere. An OOM row doesn't count, so a resumed run retries OOMs
+        once (they may have come from a since-fixed memory leak)."""
         rows_now = sweep.load_rows(raw, c.name, cwls)
         by_name = {x.name: x for x in wls}
         for w in cwls:
@@ -138,12 +145,14 @@ def run_pytorch(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: l
                     pass
             if have and all(str(r.get("bench_error", "")).startswith("OOM: static batch") for r in have):
                 continue          # computed up front from the KV size: retrying can't change it
-            p = sampling.Policy(1, policy.max_repeats, policy.target_cv) if sampling.is_quiet(cvs, policy) else policy
-            if sampling.need_more(have, len(have), p):
+            if sampling.need_more(have, len(have), sampling.cell_policy(policy, c, w)):
                 return False
-            cv = sampling.cv([r.get("output_throughput") for r in have if sampling.good(r)])
-            if cv == cv:
-                cvs.append(cv)
+        # the quality baseline / quantized configs need their quality pass too (crashed, or moved aside)
+        from . import quality
+        if getattr(a, "quality", True) and not fake_mode() and (c.name == "pt_sdpa" or c.pt.get("quant")) \
+                and c.pt.get("mode", "generate") == "generate" and not c.pt.get("assisted") \
+                and quality.load(raw, c.name) is None:
+            return False
         return True
 
     for i, (c, cwls) in enumerate(plan, 1):
@@ -176,6 +185,7 @@ def run_pytorch(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: l
             return len(list(raw.glob(f"{c.name}__{w.name}__r*.row.json")))
 
         start_rows = {w.name: n_rows(w) for w in cwls}     # progress is measured against this session
+        session = f"{c.name}@{time.strftime('%Y%m%dT%H%M%S')}"     # one per config run, crash restarts included
         t0, attempt, idle, crashes, rc = time.perf_counter(), 0, 0, [], 0
         n_before = len(list(raw.glob(f"{c.name}__*.row.json")))
         with open(log, "a" if targets is not None else "w") as lf:
@@ -191,7 +201,11 @@ def run_pytorch(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: l
                        "--max-batches", str(a.max_batches), "--seed", str(a.seed), "--draft-model", draft,
                        "--device", a.device, "--kv-tokens", str(kv_tokens or 0),
                        "--min-repeats", str(a.min_repeats), "--max-repeats", str(a.max_repeats),
-                       "--target-cv", str(a.target_cv)]
+                       "--target-cv", str(a.target_cv), "--session-id", session,
+                       *([] if getattr(a, "quality", True) else ["--no-quality"]),
+                       "--retry-round", str(int(getattr(a, "retry_round", 0) or 0)),
+                       "--smi-ids", ",".join(a.hw.smi_ids(c.gpus(a.tp))) if getattr(a, "hw", None) is not None
+                       and not a.hw.unified else ""]
                 if tgt is not None:
                     cmd += ["--targets-json", json.dumps(tgt)]
                 if a.slo:
@@ -246,6 +260,7 @@ def run_pytorch(a: argparse.Namespace, run_dir: Path, cfgs: list[Config], wls: l
         eta.tick()
         facts = json.loads(fpath.read_text()) if fpath.exists() else \
             dict(status="failed", error=f"worker exited {rc} before writing facts")
+        facts["session_id"] = session
         if crashes:
             facts["crashed_workloads"] = crashes
         if targets is not None:

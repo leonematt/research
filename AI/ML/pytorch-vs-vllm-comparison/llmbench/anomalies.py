@@ -191,8 +191,11 @@ def detect(run_dir: Path, noisy_cv: float = 0.10, dip: float = 0.25, preempted: 
     return uniq
 
 
-def plan_retries(findings: list[dict], max_pairs: int) -> dict[str, dict[str, dict[str, int]]]:
-    """{engine: {config: {workload ('*' = all its workloads): extra good repeats}}}, most severe first."""
+def plan_retries(findings: list[dict], max_pairs: int, paired_bases=None) -> dict[str, dict[str, dict[str, int]]]:
+    """{engine: {config: {workload ('*' = all its workloads): extra good repeats}}}, most severe first.
+    paired_bases(config) -> configs compared with it: they are re-measured on the same workloads in
+    the same round, so every comparison involving a retried cell has both sides from one session
+    round (results.aggregate never mixes rounds)."""
     plan: dict[str, dict[str, dict[str, int]]] = {}
     pairs = 0
     for f in findings:
@@ -206,6 +209,14 @@ def plan_retries(findings: list[dict], max_pairs: int) -> dict[str, dict[str, di
                 continue
             pairs += 1
         cur[f["workload"]] = max(cur.get(f["workload"], 0), int(f.get("extra_repeats") or 1))
+    if paired_bases is not None:
+        for eng in list(plan):
+            for cfg, wls in list(plan[eng].items()):
+                for base in paired_bases(cfg):
+                    beng = "pytorch" if str(base).startswith("pt_") else "vllm"
+                    bcur = plan.setdefault(beng, {}).setdefault(base, {})
+                    for wl, k in wls.items():
+                        bcur.setdefault(wl, k)
     return plan
 
 

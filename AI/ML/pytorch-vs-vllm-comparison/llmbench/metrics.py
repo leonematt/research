@@ -52,3 +52,19 @@ def parse_slo(s: Optional[str]) -> Optional[dict]:
         k, v = kv.split(":")
         out[k] = float(v)
     return out
+
+
+LITTLE_TOL = 1.05
+
+
+def littles_check(row: dict, w) -> dict:
+    """Closed loop at concurrency C can't hold more than C requests at once, so by Little's law
+    request_throughput * mean E2E <= C. A ratio above LITTLE_TOL means the client let more than C
+    in flight, or measured latency from later than submission."""
+    if not getattr(w, "closed_loop", False) or not w.concurrency:
+        return {}
+    rt, e2e = row.get("request_throughput"), row.get("mean_e2el_ms")
+    if not rt or not e2e or rt != rt or e2e != e2e:
+        return {}
+    ratio = rt * e2e / 1e3 / w.concurrency
+    return dict(littles_ratio=round(ratio, 4), littles_ok=float(ratio <= LITTLE_TOL))
